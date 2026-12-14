@@ -98,7 +98,16 @@ std::vector<std::shared_ptr<key_range_split const>> plan_key_range_splits(
     std::size_t first;  ///< Its first column's index, which orders classes alike on every worker.
     std::vector<key_column> members;
     std::int64_t largest_rows = 0;
-    std::optional<std::size_t> largest;
+    /// The member the boundaries come from: the clustered one of the most rows, of at least a row
+    /// group per worker so that every range gets one.
+    std::optional<std::size_t> source;
+  };
+  auto const row_groups = [](key_column const& m) {
+    std::size_t n = 0;
+    for (auto const& file : m.row_groups) {
+      n += file.size();
+    }
+    return n;
   };
   std::vector<key_class> classes;
   std::map<std::size_t, std::size_t> class_of_root;
@@ -109,9 +118,10 @@ std::vector<std::shared_ptr<key_range_split const>> plan_key_range_splits(
     auto& k = classes[it->second];
     auto m  = describe_key_column(keys.columns[i], sources);
     if (!m) { continue; }
-    if (!k.largest || m->rows > k.largest_rows) {
-      k.largest      = k.members.size();
-      k.largest_rows = m->rows;
+    k.largest_rows = std::max(k.largest_rows, m->rows);
+    if (m->clustered && row_groups(*m) >= world &&
+        (!k.source || m->rows > k.members[*k.source].rows)) {
+      k.source = k.members.size();
     }
     k.members.push_back(std::move(*m));
   }
@@ -124,9 +134,9 @@ std::vector<std::shared_ptr<key_range_split const>> plan_key_range_splits(
   std::uint32_t next_id = 1;
   for (auto const c : order) {
     auto& k = classes[c];
-    if (!k.largest || !k.members[*k.largest].clustered) { continue; }
+    if (!k.source) { continue; }
     std::vector<key_row_group> table;
-    for (auto const& file : k.members[*k.largest].row_groups) {
+    for (auto const& file : k.members[*k.source].row_groups) {
       table.insert(table.end(), file.begin(), file.end());
     }
     auto const boundaries = key_range_boundaries(by_min_key(std::move(table)), world);
