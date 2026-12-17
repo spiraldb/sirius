@@ -14,7 +14,10 @@
  * limitations under the License.
  */
 
-#include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
+#ifdef SIRIUS_ENABLE_VORTEX
+#include "vortex_scan/planner.hpp"
+#include "vortex_scan/vortex_table_function.hpp"
+#endif
 
 #include "duckdb/common/enums/tuple_data_layout_enums.hpp"
 #include "duckdb/common/exception.hpp"
@@ -41,6 +44,7 @@
 #include "planner/dynamic_filter/build_key_domain.hpp"
 #include "planner/proven_unique_scan_columns.hpp"
 #include "planner/sirius_plan_flat_tree.hpp"
+#include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
 #include "transparent/parquet_footer_statistics.hpp"
 
 #include <algorithm>
@@ -292,6 +296,10 @@ bool judge_other_side(other_sides& sides,
       auto const& get = op.Cast<duckdb::LogicalGet>();
       if (!get.children.empty() || !get.has_estimated_cardinality) { return false; }
       auto rows = transparent::parquet_scan_row_count(get);
+#ifdef SIRIUS_ENABLE_VORTEX
+      if (auto const* bind = vortex_scan::validated_bind(sides.context, get))
+        rows = bind->row_count;
+#endif
       if (!rows) { rows = duckdb_base_table_cardinality{sides.context}(get); }
       if (!rows) { return false; }
       auto const scanned = static_cast<double>(get.estimated_cardinality);
@@ -439,6 +447,12 @@ std::optional<double> most_distinct_values(duckdb::ClientContext& context,
                  transparent::parquet_scan_value_span(get, column.GetPrimaryIndex())) {
       most = static_cast<double>(*span);
     }
+#ifdef SIRIUS_ENABLE_VORTEX
+    if (!most) {
+      if (auto const* bind = vortex_scan::validated_bind(context, get))
+        most = vortex_scan::integer_value_span(*bind, column.GetPrimaryIndex());
+    }
+#endif
     if (most && get.has_estimated_cardinality) {
       most = std::min(*most, std::max(1.0, static_cast<double>(get.estimated_cardinality)));
     }

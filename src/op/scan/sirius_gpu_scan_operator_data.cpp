@@ -16,6 +16,8 @@
 
 // sirius
 #include "compression/compressed_representation.hpp"
+#include "data/encoded_pin_representation.hpp"
+#include "memory/size_arithmetic.hpp"
 #include "transparent/replay_admission.hpp"
 
 #include <cudf/table/table.hpp>
@@ -290,6 +292,7 @@ void scan_operator_input::prepare_for_processing(
   if (batch && !stolen_table && !stolen_table_consumed && !compressed_passthrough) {
     bool needs_upload      = false;
     bool needs_device_copy = false;
+    bool prefetched_vortex = false;
     {
       auto ro          = batch->to_read_only();
       auto const* data = ro.get_data();
@@ -302,6 +305,10 @@ void scan_operator_input::prepare_for_processing(
         data != nullptr && (ro.get_current_tier() != ::cucascade::memory::Tier::GPU || !gpu_rep);
       needs_device_copy = gpu_rep && requested_memory_space && ro.get_memory_space() &&
                           ro.get_memory_space()->get_id() != requested_memory_space->get_id();
+      if (auto const* decoded =
+            dynamic_cast<::sirius::decompression_pushdown_batch_representation const*>(data)) {
+        prefetched_vortex = decoded->per_query_vortex_output() && !needs_device_copy;
+      }
       if (!needs_upload && gpu_rep) { record_decode_outcome(data); }
     }
     if (needs_device_copy) {
@@ -322,7 +329,7 @@ void scan_operator_input::prepare_for_processing(
         },
         *prepared);
     }
-    if (needs_upload && requested_memory_space) {
+    if ((needs_upload || prefetched_vortex) && requested_memory_space) {
       auto& registry = ::sirius::converter_registry::get();
       auto mut       = batch->to_mutable();
       // Prefetch can finish between the read-only check and this exclusive lock.
@@ -422,6 +429,20 @@ void scan_operator_input::prepare_for_processing(
             ask_for_survivors(host_rep);
           }
         }
+        if (auto* encoded = dynamic_cast<::sirius::encoded_pin_representation*>(mut.get_data())) {
+          if (!enable_fused_scan_filter || selection_unprofitable || mvcc_keep_mask.has_mask()) {
+            encoded->disable_row_selection();
+            decode_attached.clear();
+          } else if (consumer && encoded->supports_membership_selection()) {
+            auto selection = consumer->select_for_decode(consumer->decode_bindings());
+            auto probes    = snapshot_membership_probes(selection, encoded->num_columns());
+            if (encoded->set_membership_probes(std::move(probes.probes), probes.generation)) {
+              decode_attached = std::move(probes.attached);
+            } else {
+              decode_attached.clear();
+            }
+          }
+        }
         try {
           mut.convert_to<cucascade::gpu_table_representation>(
             registry, requested_memory_space, stream);
@@ -434,9 +455,8 @@ void scan_operator_input::prepare_for_processing(
       }
       record_decode_outcome(mut.get_data());
 
-      // Conversion produces a fresh owned table for this split (raw GPU pins and prefetched
-      // tables fail converted_here), so a filter-free scan may
-      // transfer its columns without touching shared pin storage. A decode-row-filtered split has
+      // A fresh conversion or a per-split Vortex decode owns its output, so a filter-free scan
+      // may transfer columns without touching shared pin storage. A decode-row-filtered split has
       // no filter copy left to make, so it regains the steal regardless of row_filter_pending.
       // Masked splits keep the view path: they filter by copy and need the source view alive. A
       // carrier-converting split retains the whole source until execute's transactional steal has
@@ -444,10 +464,18 @@ void scan_operator_input::prepare_for_processing(
       // allocating GPU operation follows the take, so an OOM retry can never re-enter materialize
       // on a consumed split. A deferring split breaks that premise — substitution allocates the
       // rowid after the take — so it keeps the view path and the wrapper keeps its source.
-      if (converted_here && converted_table_transferable() && late_mat_wants_survivors) {
+      auto const* decoded =
+        dynamic_cast<::sirius::decompression_pushdown_batch_representation const*>(mut.get_data());
+      bool const vortex_output      = decoded && decoded->per_query_vortex_output();
+      bool const owns_decoded_table = converted_here || vortex_output;
+      // Encoded Vortex COUNT(*) already produced BOOL8. A decoded host pin instead
+      // needs its physical column intact if allocating the synthetic carrier fails.
+      bool const keep_source = late_mat_wants_survivors || (synthesize_row_count && !vortex_output);
+      if (owns_decoded_table && converted_table_transferable() && keep_source) {
         _decoded_table_kept = true;
-      } else if (converted_here && converted_table_transferable()) {
+      } else if (owns_decoded_table && converted_table_transferable()) {
         if (auto* gpu_rep = dynamic_cast<::cucascade::gpu_table_representation*>(mut.get_data())) {
+          if (!converted_here && needs_carrier_conversion) { gpu_rep->wait_for_writer(stream); }
           auto& space        = gpu_rep->get_memory_space();
           stolen_table_bytes = gpu_rep->get_size_in_bytes();
           if (needs_carrier_conversion) {
@@ -508,6 +536,7 @@ void scan_operator_input::record_decode_outcome(::cucascade::idata_representatio
   pushdown_filter_only_columns_dropped = outcome.filter_only_columns_dropped;
   pushdown_predicate_columns           = outcome.predicate_columns;
   pushdown_predicates_enforced         = outcome.predicates_enforced;
+  pushdown_omitted_filter_columns      = outcome.omitted_filter_columns;
   pushdown_compacted                   = outcome.compacted;
   pushdown_survivors                   = outcome.survivor_rows;
   if (pushdown_selection_unprofitable && outcome.selection_unprofitable) {
@@ -555,24 +584,18 @@ void scan_operator_input::report_membership_keep(
 std::unique_ptr<cudf::table> scan_operator_input::transactionally_steal_converted_table(
   std::size_t output_width, const converted_table_builder& builder, ::cuda::stream_ref stream) const
 {
-  // This gate is deliberately narrower than the generic resident path. Only prepare's own fresh
-  // conversion may set pending; raw GPU pins and splits with filtering still ahead of them stay
-  // view-backed. A decode-row-filtered split's filter is already applied, so it qualifies — the
-  // caller vouches for the projection this path skips (see execute's leading-identity check).
-  // Predicate-substituted columns are trailing pure-filter columns and thus can never pass the
-  // width check below, but a values-only source is a correctness invariant here, so refuse them
-  // explicitly rather than by that coincidence.
+  // The caller checks the projection. Predicate carriers and columns still needed by a filter
+  // must stay available to the normal scan path.
   if (!converted_table_steal_pending || !needs_carrier_conversion || stolen_table_consumed ||
-      stolen_table || !converted_table_transferable() || !pushdown_predicate_columns.empty()) {
+      stolen_table || !converted_table_transferable() || !pushdown_predicate_columns.empty() ||
+      !pushdown_omitted_filter_columns.empty()) {
     return nullptr;
   }
 
   auto batch = get_cached_batch();
   if (!batch) { return nullptr; }
 
-  // Keep the exclusive lock and the complete source table through every potentially allocating
-  // builder operation. In particular, rmm::out_of_memory unwinds only the replacement columns and
-  // this lock; the wrapper still owns every source column for the scheduler's retry.
+  // Keep the source intact until the replacement is ready so an allocation failure can retry.
   auto mut      = batch->to_mutable();
   auto* gpu_rep = dynamic_cast<::cucascade::gpu_table_representation*>(mut.get_data());
   if (gpu_rep == nullptr) { return nullptr; }
@@ -647,6 +670,10 @@ std::size_t scan_operator_input::get_estimated_size_in_bytes() const
     // decompress then over-allocates into the downgrade path — which cannot evict
     // the pinned GPU entry, so the query deadlocks. Uncompressed batches report
     // equal sizes, so this is a no-op for them.
+    // Vortex's encoded bytes are already resident and charged by the pin. Its typed output
+    // estimate is independent of that size; the working-set estimate covers decode temporaries.
+    if (dynamic_cast<::sirius::encoded_pin_representation const*>(data))
+      return data->get_uncompressed_data_size_in_bytes();
     return std::max(data->get_size_in_bytes(), data->get_uncompressed_data_size_in_bytes());
   }
   return 0;
@@ -659,7 +686,8 @@ std::size_t scan_operator_input::get_estimated_working_set_size_in_bytes() const
 
 bool scan_operator_input::keeps_decoded_table() const
 {
-  if (!late_mat_wants_survivors || !is_resident() || stolen_table || stolen_table_consumed) {
+  if ((!late_mat_wants_survivors && !synthesize_row_count) || !is_resident() || stolen_table ||
+      stolen_table_consumed) {
     return false;
   }
   if (_decoded_table_kept) { return true; }
@@ -696,6 +724,41 @@ std::size_t scan_operator_input::get_estimated_working_set_size_in_bytes(
       return 2 * decode_bytes + mvcc_keep_mask.row_count + mvcc_keep_mask.view().size_bytes();
     }
     return decode_bytes;
+  }
+  // Encoded Vortex pins distinguish their output footprint from decode temporaries.
+  // Do not run Simpatico's compaction forecast or multiply its scratch by the filter-copy
+  // envelope: Vortex answers predicates in place, and its post-filter output adds one table.
+  if (auto const* batch =
+        std::get_if<std::shared_ptr<cucascade::data_batch>>(&materialization_info);
+      batch && *batch) {
+    auto ro = (*batch)->to_read_only();
+    if (auto const* encoded =
+          dynamic_cast<::sirius::encoded_pin_representation const*>(ro.get_data())) {
+      bool const late_membership = enable_fused_scan_filter &&
+                                   encoded->supports_membership_selection() && consumer &&
+                                   !mvcc_keep_mask.has_mask();
+      auto bytes = encoded->decode_working_set_bytes();
+      if (late_membership) {
+        // Publication can race this estimate: admit full key carriers and BOOL8/masks
+        // before the decode-time snapshot, bounded by the same membership cap.
+        auto const cap = std::min(std::size_t{8}, fused_scan.max_membership_sources);
+        bytes          = sirius::memory::saturating_add(
+          bytes,
+          sirius::memory::saturating_mul(static_cast<std::size_t>(encoded->num_rows()), 10 * cap));
+      }
+      if (row_filter_pending || mvcc_keep_mask.has_mask())
+        bytes =
+          sirius::memory::saturating_add(bytes, encoded->get_uncompressed_data_size_in_bytes());
+      if (row_filter_pending)
+        bytes =
+          sirius::memory::saturating_add(bytes, static_cast<std::size_t>(encoded->num_rows()));
+      if (mvcc_keep_mask.has_mask())
+        bytes = sirius::memory::saturating_add(
+          bytes,
+          sirius::memory::saturating_add(mvcc_keep_mask.row_count,
+                                         mvcc_keep_mask.view().size_bytes()));
+      return bytes;
+    }
   }
   auto const batch_bytes = get_estimated_size_in_bytes();
   // A deferral's rowid column is allocated beside every envelope below, whether or not the table

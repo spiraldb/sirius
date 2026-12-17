@@ -47,6 +47,10 @@
 #include "planner/sirius_plan_flat_tree.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_context.hpp"
+#ifdef SIRIUS_ENABLE_VORTEX
+#include "vortex_scan/planner.hpp"
+#include "vortex_scan/vortex_table_function.hpp"
+#endif
 
 #include <cudf/utilities/traits.hpp>
 
@@ -534,6 +538,20 @@ bool served_from_gpu_pin(duckdb::ClientContext& context, duckdb::LogicalGet cons
       table.ParentSchema().name.GetIdentifierName(),
       table.name.GetIdentifierName(),
       sirius::duckdb_table_identity{table.oid, table.GetStorage().GetRowGroupCollection()});
+#ifdef SIRIUS_ENABLE_VORTEX
+  } else if (auto const* bind = vortex_scan::validated_bind(context, get)) {
+    if (bind->remote_source) { return false; }
+    vortex_scan::require_bound_file_access(context, *bind);
+    auto const source_names = scan_source_names(get);
+    for (auto const& candidate :
+         scan_manager.find_pinned_entries_for_vortex(*bind, get.GetColumnIds())) {
+      if (candidate->tier == cucascade::memory::Tier::GPU &&
+          !candidate->cache_info.column_projection_for(get.GetColumnIds(), source_names).empty()) {
+        return true;
+      }
+    }
+    return false;
+#endif
   } else {
     // Other sources, such as Iceberg tables that map columns by field id, may refuse raw cached
     // rows even for the same files.

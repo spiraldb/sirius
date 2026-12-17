@@ -2274,6 +2274,52 @@ TEST_CASE("Footer admission inherits the remote engine cap until a connection ov
   expect(fixture.con, false);
 }
 
+#ifdef SIRIUS_ENABLE_VORTEX
+TEST_CASE("Prepared Vortex reads recheck remote sources after scan elimination",
+          "[s3][integration][sql][vortex][prepared]")
+{
+  auto env = load_s3_test_env();
+  if (should_skip_s3_env(env)) return;
+  s3_sql_fixture fixture(*env);
+  set_gpu_execution(fixture.con, true);
+  std::ifstream input(SIRIUS_VORTEX_S3_TEST_FIXTURE, std::ios::binary);
+  REQUIRE(input.is_open());
+  std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>{input}, {}};
+  REQUIRE_FALSE(bytes.empty());
+  std::string const key = "prepared-vortex/object.vortex";
+  if (!sirius::test::put_s3_test_object(key, bytes)) {
+    SKIP("a managed S3 test server is required for object replacement");
+  }
+  auto sql = "SELECT count(*) FROM sirius_read_vortex(" + sql_quote(s3_uri(env->bucket, key)) +
+             ") WHERE false";
+  require_query_ok(fixture.con, "PREPARE remote_vortex AS " + sql);
+  REQUIRE(collect_rows(*require_query_ok(fixture.con, "EXECUTE remote_vortex")) ==
+          std::vector<std::vector<std::string>>{{"0"}});
+  SECTION("a prepared remote read cannot execute in CPU mode")
+  {
+    set_gpu_execution(fixture.con, false);
+    auto result = fixture.con.Query("EXECUTE remote_vortex");
+    REQUIRE(result->HasError());
+    CHECK(result->GetError().find("require GPU execution") != std::string::npos);
+  }
+  SECTION("revoking external access invalidates the prepared source")
+  {
+    require_query_ok(fixture.con, "SET enable_external_access = false");
+    auto result = fixture.con.Query("EXECUTE remote_vortex");
+    REQUIRE(result->HasError());
+    CHECK(result->GetError().find("file system operations are disabled") != std::string::npos);
+  }
+  SECTION("an equal-size overwrite invalidates the prepared source")
+  {
+    bytes.front() ^= 1;
+    REQUIRE(sirius::test::put_s3_test_object(key, bytes));
+    auto result = fixture.con.Query("EXECUTE remote_vortex");
+    REQUIRE(result->HasError());
+    CHECK(result->GetError().find("Vortex retained object changed") != std::string::npos);
+  }
+}
+#endif
+
 TEST_CASE("transparent S3 footer statistics follow an equal-size overwrite",
           "[s3][integration][sql][transparent][glob][parquet_footer_statistics]")
 {

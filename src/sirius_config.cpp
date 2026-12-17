@@ -368,6 +368,10 @@ output::parquet_compression parsed_sirius_config::parquet_output_compression() c
 {
   return impl_->settings.parquet_output_compression();
 }
+const vortex_config& parsed_sirius_config::get_vortex_config() const noexcept
+{
+  return impl_->settings.get_vortex_config();
+}
 const compression_config& parsed_sirius_config::get_compression_config() const noexcept
 {
   return impl_->settings.get_compression_config();
@@ -755,6 +759,13 @@ try {
   compression.spill_encode_reserve_fraction = c.spill_encode_reserve_fraction.get();
 
   settings._parquet_output_compression = user.output.parquet.compression.get();
+
+  auto const& vx = user.vortex;
+  auto& vortex   = settings._vortex_config;
+  if (auto const* level = vx.log_level.get_if()) { vortex.log_level = *level; }
+  vortex.remote_concurrency     = vx.remote_concurrency.get();
+  vortex.max_logical_read_bytes = vx.max_logical_read_bytes.get().count();
+  vortex.max_live_read_bytes    = vx.max_live_read_bytes.get().count();
 
   // -- memory spaces listed one by one: all GPU, then host, then disk spaces
   for (auto const& space : user.space.gpu) {

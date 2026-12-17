@@ -14,10 +14,13 @@
  * limitations under the License.
  */
 
-#include "transparent/plan_source_policy.hpp"
+#ifdef SIRIUS_ENABLE_VORTEX
+#include "vortex_scan/vortex_table_function.hpp"
+#endif
 
 #include "planner/connector_registry.hpp"
 #include "sirius_sql_rewrite.hpp"
+#include "transparent/plan_source_policy.hpp"
 
 #include <duckdb/common/error_data.hpp>
 #include <duckdb/common/exception.hpp>
@@ -61,6 +64,13 @@ scan_source_policy classify(duckdb::BoundTableFunction const& function,
   if (entry) {
     result.source             = entry->byte_source;
     result.permits_cpu_replay = entry->permits_cpu_replay;
+#ifdef SIRIUS_ENABLE_VORTEX
+    if (entry->kind == op::scan::source_kind::vortex &&
+        bind->Cast<vortex_scan::bind_data>().remote_source) {
+      result.source             = byte_source_class::sirius_owned_s3;
+      result.permits_cpu_replay = false;
+    }
+#endif
     if (result.source == byte_source_class::stream)
       result.reason = "stream source has no CPU body";
     else if (result.source == byte_source_class::sirius_owned_s3)

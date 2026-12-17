@@ -17,6 +17,9 @@
 #pragma once
 
 #include "sirius_registration.hpp"
+#ifdef SIRIUS_ENABLE_VORTEX
+#include "vortex_scan/vortex_table_function.hpp"
+#endif
 
 #include <duckdb/common/multi_file/multi_file_states.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
@@ -27,10 +30,15 @@ namespace sirius::planner {
 
 /// The column names the table function bound, in LogicalGet order. LogicalGet::names carries the
 /// query's column aliases (`AS t(b, a)`), which name no column of the source. Falls back to
-/// LogicalGet::names, aliases included, when the bind data is neither of the two kinds below or
+/// LogicalGet::names, aliases included, when the bind data is none of the kinds below or
 /// holds a different number of columns.
 inline duckdb::vector<std::string> scan_source_names(duckdb::LogicalGet const& op)
 {
+#ifdef SIRIUS_ENABLE_VORTEX
+  if (auto const* bind = dynamic_cast<vortex_scan::bind_data const*>(op.bind_data.get());
+      bind && bind->names.size() == op.names.size())
+    return bind->names;
+#endif
   if (auto const* multi_file = dynamic_cast<duckdb::MultiFileBindData const*>(op.bind_data.get());
       multi_file && multi_file->names.size() == op.names.size()) {
     return duckdb::IdentifiersToStrings(multi_file->names);

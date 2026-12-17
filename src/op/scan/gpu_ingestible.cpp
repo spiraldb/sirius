@@ -140,9 +140,10 @@ filtered_table gpu_ingestible::materialize_table(
       // Allocate shadow facts before consuming the transactional source. A host
       // allocation failure must leave the stolen table available for retry.
       auto result =
-        finish(filtered_table{.state               = decoded_state,
-                              .predicate_columns   = split.pushdown_predicate_columns,
-                              .predicates_enforced = split.pushdown_predicates_enforced});
+        finish(filtered_table{.state                  = decoded_state,
+                              .predicate_columns      = split.pushdown_predicate_columns,
+                              .predicates_enforced    = split.pushdown_predicates_enforced,
+                              .omitted_filter_columns = split.pushdown_omitted_filter_columns});
       if (result.execution) result.execution->layout_width = split.stolen_table->num_columns();
       result.table                = owning_table_view{std::move(split.stolen_table)};
       split.stolen_table_consumed = true;
@@ -185,7 +186,8 @@ filtered_table gpu_ingestible::materialize_table(
                                  .state               = decoded_state,
                                  .predicate_columns   = split.pushdown_predicate_columns,
                                  .predicates_enforced = split.pushdown_predicates_enforced,
-                                 .stored_bytes        = stored_bytes});
+                                 .stored_bytes        = stored_bytes,
+                                 .omitted_filter_columns = split.pushdown_omitted_filter_columns});
   }
 }
 

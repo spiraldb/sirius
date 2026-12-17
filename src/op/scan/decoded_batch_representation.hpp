@@ -48,17 +48,32 @@ class decompression_pushdown_batch_representation final
   decompression_pushdown_batch_representation(std::unique_ptr<cudf::table> table,
                                               ::cucascade::memory::memory_space& memory_space,
                                               ::cuda::stream_ref writer_stream,
-                                              pushdown_outcome outcome)
+                                              pushdown_outcome outcome,
+                                              bool per_query_vortex_output = false)
     : ::cucascade::gpu_table_representation(std::move(table), memory_space, writer_stream),
-      _outcome(outcome)
+      _outcome(outcome),
+      _per_query_vortex_output(per_query_vortex_output)
   {
     if (writer_stream.get() == nullptr) { record_writer_event(writer_stream); }
   }
 
+  std::unique_ptr<::cucascade::idata_representation> clone(::cuda::stream_ref stream) const override
+  {
+    auto copied = ::cucascade::gpu_table_representation::clone(stream);
+    auto& gpu   = copied->cast<::cucascade::gpu_table_representation>();
+    auto table  = gpu.release_table(stream);
+    return std::make_unique<decompression_pushdown_batch_representation>(
+      std::move(table), gpu.get_memory_space(), stream, _outcome, _per_query_vortex_output);
+  }
+
   [[nodiscard]] const pushdown_outcome& outcome() const noexcept { return _outcome; }
+  // Vortex pins cache encoded bytes; their decoded tables are private to one scan split,
+  // including when prefetch converted them before prepare_for_processing.
+  [[nodiscard]] bool per_query_vortex_output() const noexcept { return _per_query_vortex_output; }
 
  private:
   pushdown_outcome _outcome;
+  bool _per_query_vortex_output = false;
 };
 
 }  // namespace sirius

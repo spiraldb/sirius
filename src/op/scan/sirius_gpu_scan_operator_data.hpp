@@ -354,6 +354,8 @@ class scan_operator_input : public op::operator_data {
   /// copy). Stamped by drain_cached_provider on resident splits; scan_info
   /// splits fold filter costs into their own estimates instead.
   bool row_filter_pending{false};
+  /// Post-projection may need to allocate a BOOL8 carrier from the decoded row count.
+  bool synthesize_row_count{false};
   /// True when the recorded outcome is a pushdown_outcome::row_filtered: the decode already applied
   /// the split's whole table-filter conjunction and every column is compacted to the surviving
   /// rows. materialize_table then returns filter_state::ROW_FILTERED so post_filter_and_project
@@ -370,6 +372,7 @@ class scan_operator_input : public op::operator_data {
   /// post_filter_and_project, which rewrites those columns' filter conjunct to
   /// a bare boolean reference. Empty when nothing was substituted.
   std::vector<std::size_t> pushdown_predicate_columns;
+  std::vector<std::size_t> pushdown_omitted_filter_columns;
   /// The decode also applied those conjuncts to the rows
   /// (pushdown_outcome::predicates_enforced), so they need not be evaluated
   /// again. False whenever the answers came from the plain predicated decode,
@@ -469,9 +472,8 @@ class scan_operator_input : public op::operator_data {
     std::optional<pushdown_outcome::membership_keep_observation> const& observation) const noexcept;
 
   /// Whether this split's own decoded table stays in the cached batch beside the scan output: a
-  /// deferring split skips the steal, so the decode's allocation and the output's copy of the
-  /// columns it keeps coexist at peak. Before preparation this is forecast from the batch still
-  /// needing conversion.
+  /// deferral or a synthetic row-count carrier can require both allocations at peak.
+  /// Before preparation this is forecast from the batch still needing conversion.
   [[nodiscard]] bool keeps_decoded_table() const;
 
   /// Bytes of the rowid column a deferral substitutes into this split's output, at the full rowid
@@ -480,7 +482,7 @@ class scan_operator_input : public op::operator_data {
 
   /// Whether the input has already been decoded for a retry (preserve dynamic filter history)
   bool _decoded_input_reused{false};
-  /// Set by prepare_for_processing when a deferral kept the converted table in the cached batch.
+  /// Set by prepare_for_processing when assembly kept the converted table in the cached batch.
   bool _decoded_table_kept{false};
   /// Per-query readahead bookkeeping this split reports into; null when the
   /// producer does not track readahead.

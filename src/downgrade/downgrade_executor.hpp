@@ -120,6 +120,7 @@ class downgrade_executor {
   downgrade_executor& operator=(downgrade_executor&&)      = delete;
 
   void start();
+  /// Join workers while retaining CUDA streams until executor destruction.
   void stop();
   void drain();
 

@@ -2,7 +2,7 @@
 """Emit `CALL pin_table(...)` / `CALL unpin_table(...)` SQL for TPC-H.
 
 Used by run_tpch_parquet.sh (--pinning-mode per-query/pinned-hot) and imported by
-performance_test.py for both parquet and duckdb sources.
+performance_test.py for Parquet, DuckDB and Vortex sources.
 
 For parquet, the path argument passed to pin_table is a glob whose
 FileSystem::GlobFiles expansion must match the file list in the corresponding
@@ -15,6 +15,11 @@ Pin tier: defaults to 'gpu'; both 'gpu' and 'host' are supported. Set
 SIRIUS_PIN_TIER=host|parquet to select another tier; host converts the pinned
 table into NUMA-local pinned host memory. Any other tier raises
 NotImplementedException at bind time (src/sirius_extension.cpp).
+
+Mixed sources: in a vortex run, SIRIUS_PARQUET_TABLES (comma-separated table names)
+reads and pins those tables from the Parquet files in SIRIUS_PARQUET_TABLES_DIR
+instead, decoded like any Parquet pin. This mirrors a Simpatico run, where only the
+tables with a plan are compressed and the rest pin decoded.
 """
 from __future__ import annotations
 
@@ -258,12 +263,38 @@ def detect_pin_glob(parquet_dir: str, table: str) -> str:
     raise RuntimeError(f"no parquet files for table '{table}' under {abs_dir}")
 
 
+def resolve_vortex_files(source: str, table: str) -> list[str]:
+    """Resolve the supported single-file, sharded and per-table directory layouts."""
+    return [
+        path
+        for pattern in (f"{table}.vortex", f"{table}_*.vortex", f"{table}/*.vortex")
+        for path in sorted(glob.glob(os.path.join(glob.escape(source), pattern)))
+    ]
+
+
+def table_source(table: str, source: str, data_source: str) -> tuple[str, str]:
+    """(source, data_source) for one table, after the SIRIUS_PARQUET_TABLES override."""
+    tables = {
+        t.strip()
+        for t in os.environ.get("SIRIUS_PARQUET_TABLES", "").split(",")
+        if t.strip()
+    }
+    if data_source != "vortex" or table not in tables:
+        return source, data_source
+    parquet_dir = os.environ.get("SIRIUS_PARQUET_TABLES_DIR", "")
+    if not parquet_dir:
+        raise ValueError("SIRIUS_PARQUET_TABLES needs SIRIUS_PARQUET_TABLES_DIR")
+    return parquet_dir, "parquet"
+
+
 def _pin_call(
     table: str,
     cols: list[str],
     source: str,
     data_source: str,
     pin_globs: dict[str, str] | None = None,
+    *,
+    pin_compression: bool | None = None,
 ) -> str:
     """Emit a single `CALL pin_table(...)` for `table` in the given data source.
 
@@ -281,10 +312,28 @@ def _pin_call(
         f"SIRIUS_PIN_TIER_{table.upper()}", os.environ.get("SIRIUS_PIN_TIER", "gpu")
     )
     col_literals = ",".join(f"'{c}'" for c in cols)
+    source, data_source = table_source(table, source, data_source)
     if data_source == "duckdb":
         return (
             f"CALL pin_table(format='duckdb', tier='{tier}', "
             f"name='{table}', cols=[{col_literals}]);"
+        )
+    if data_source == "vortex":
+        if tier not in ("gpu", "host"):
+            raise ValueError("Vortex pins require tier gpu or host")
+        files = resolve_vortex_files(source, table)
+        if len(files) != 1:
+            raise ValueError(
+                f"Vortex pin needs exactly one file for {table}; found {len(files)}"
+            )
+        path = files[0].replace("'", "''")
+        # Only a per-call override bypasses the automatic GPU pin size threshold.
+        compression = ""
+        if pin_compression is not None:
+            compression = f", compression => {str(pin_compression).lower()}"
+        return (
+            f"CALL pin_table('{path}', format='vortex', tier='{tier}', "
+            f"name='{table}', cols=[{col_literals}]{compression});"
         )
     path = pin_globs[table] if pin_globs is not None else detect_pin_glob(source, table)
     path_literal = path.replace("'", "''")
@@ -296,10 +345,14 @@ def emit_pin(
     source: str,
     data_source: str = "parquet",
     pin_globs: dict[str, str] | None = None,
+    *,
+    pin_compression: bool | None = None,
 ) -> str:
     cols_by_table = QUERY_COLUMNS[query_num]
     lines = [
-        _pin_call(table, cols, source, data_source, pin_globs)
+        _pin_call(
+            table, cols, source, data_source, pin_globs, pin_compression=pin_compression
+        )
         for table, cols in cols_by_table.items()
     ]
     return "\n".join(lines) + "\n"
@@ -326,6 +379,7 @@ def emit_pin_all(
     pin_globs: dict[str, str] | None = None,
     *,
     queries=None,
+    pin_compression: bool | None = None,
 ) -> str:
     """Emit one CALL pin_table per table with the union of columns across all queries.
 
@@ -333,7 +387,9 @@ def emit_pin_all(
     erase the cache; pin everything once up front instead.
     """
     lines = [
-        _pin_call(table, cols, source, data_source, pin_globs)
+        _pin_call(
+            table, cols, source, data_source, pin_globs, pin_compression=pin_compression
+        )
         for table, cols in union_columns_by_table(queries).items()
     ]
     return "\n".join(lines) + "\n"
@@ -349,16 +405,16 @@ def emit_unpin_all(queries=None) -> str:
 
 
 def _extract_format(args: list[str]) -> tuple[list[str], str]:
-    """Pull an optional `--format parquet|duckdb` out of `args` (default parquet)."""
+    """Pull an optional `--format parquet|duckdb|vortex` out of `args` (default parquet)."""
     data_source = "parquet"
     if "--format" in args:
         i = args.index("--format")
         if i + 1 >= len(args):
-            raise ValueError("--format requires a value (parquet|duckdb)")
+            raise ValueError("--format requires a value (parquet|duckdb|vortex)")
         data_source = args[i + 1]
-        if data_source not in ("parquet", "duckdb"):
+        if data_source not in ("parquet", "duckdb", "vortex"):
             raise ValueError(
-                f"--format must be parquet or duckdb (got {data_source!r})"
+                f"--format must be parquet, duckdb or vortex (got {data_source!r})"
             )
         del args[i : i + 2]
     return args, data_source
@@ -373,7 +429,7 @@ def main(argv: list[str]) -> int:
             "       tpch_pin_columns.py unpin-all\n"
             "\n"
             "Source: --format parquet (default) needs <parquet_dir>; --format duckdb\n"
-            "pins native catalog tables by name (no path).\n"
+            "pins native catalog tables by name (no path). --format vortex needs a directory.\n"
             "Tier: defaults to 'gpu'; set SIRIUS_PIN_TIER=host|parquet for the others\n"
             "(both 'gpu' and 'host' are supported).",
             file=sys.stderr,
@@ -387,15 +443,17 @@ def main(argv: list[str]) -> int:
         return 1
 
     if cmd == "pin-all":
-        if data_source == "parquet" and len(args) != 1:
-            print("pin-all requires <parquet_dir> (parquet format)", file=sys.stderr)
+        if data_source in ("parquet", "vortex") and len(args) != 1:
+            print(
+                "pin-all requires a data directory (parquet or vortex)", file=sys.stderr
+            )
             return 1
         if data_source == "duckdb" and len(args) > 1:
             print("pin-all (duckdb) takes no <parquet_dir>", file=sys.stderr)
             return 1
         try:
             sys.stdout.write(emit_pin_all(args[0] if args else "", data_source))
-        except RuntimeError as e:
+        except (RuntimeError, ValueError) as e:
             print(str(e), file=sys.stderr)
             return 1
         return 0
@@ -428,15 +486,15 @@ def main(argv: list[str]) -> int:
         return 1
 
     if cmd == "pin":
-        if data_source == "parquet" and len(rest) != 1:
-            print("pin requires <parquet_dir> (parquet format)", file=sys.stderr)
+        if data_source in ("parquet", "vortex") and len(rest) != 1:
+            print("pin requires a data directory (parquet or vortex)", file=sys.stderr)
             return 1
         if data_source == "duckdb" and len(rest) > 1:
             print("pin (duckdb) takes only <q_num>", file=sys.stderr)
             return 1
         try:
             sys.stdout.write(emit_pin(q, rest[0] if rest else "", data_source))
-        except RuntimeError as e:
+        except (RuntimeError, ValueError) as e:
             print(str(e), file=sys.stderr)
             return 1
     elif cmd == "unpin":

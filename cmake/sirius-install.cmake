@@ -19,6 +19,13 @@ install(
   DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/sirius"
   COMPONENT sirius_library)
 
+if(SIRIUS_ENABLE_VORTEX)
+  install(
+    FILES "$<TARGET_FILE:vortex_cuda_ffi-shared>"
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    COMPONENT sirius_library)
+endif()
+
 if(SIRIUS_BUILD_SHARED)
   install(
     TARGETS sirius_shared

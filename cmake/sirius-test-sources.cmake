@@ -506,3 +506,28 @@ set(TEST_SOURCES
 # caught by the check-orphan-tests pre-commit hook
 # (scripts/check_orphan_tests.py) rather than a configure-time glob — see
 # test/cpp/orphan_test_allowlist.txt.
+
+if(SIRIUS_ENABLE_VORTEX)
+  list(
+    APPEND
+    TEST_SOURCES
+    test/cpp/vortex_scan/test_split_validation.cpp
+    test/cpp/vortex_scan/test_io_adapter.cpp
+    test/cpp/vortex_scan/test_lookahead.cpp
+    test/cpp/vortex_scan/test_transfer_options.cpp
+    test/cpp/scan/test_vortex_smoke.cpp
+    test/cpp/integration/test_vortex_cpu.cpp
+    test/cpp/integration/test_gpu_execution_vortex.cpp)
+  set_source_files_properties(
+    test/cpp/integration/test_s3_sql_surface.cpp
+    PROPERTIES
+      COMPILE_DEFINITIONS
+      "SIRIUS_VORTEX_S3_TEST_FIXTURE=\"${SIRIUS_VORTEX_SOURCE_DIR}/vortex-ffi/test/data/mixed-dictionary-struct.vortex\""
+  )
+  set_source_files_properties(
+    test/cpp/integration/test_vortex_cpu.cpp
+    PROPERTIES
+      COMPILE_DEFINITIONS
+      "SIRIUS_VORTEX_NULLABLE_ROOT_FIXTURE=\"${SIRIUS_VORTEX_SOURCE_DIR}/vortex-ffi/test/data/nullable-root.vortex\""
+  )
+endif()

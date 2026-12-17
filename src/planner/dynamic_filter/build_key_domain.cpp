@@ -31,6 +31,10 @@
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_registration.hpp"
+#ifdef SIRIUS_ENABLE_VORTEX
+#include "vortex_scan/planner.hpp"
+#include "vortex_scan/vortex_table_function.hpp"
+#endif
 
 #include <algorithm>
 #include <optional>
@@ -207,13 +211,22 @@ op::dynamic_filter_domain_evidence evidence_for_column(
                : op::dynamic_filter_domain_evidence{
                    cardinality, op::dynamic_filter_domain_source::catalog_bound, false};
     }
-    auto const& function_name = get.function.GetName();
-    if (function_name != "read_parquet" && function_name != "parquet_scan" &&
-        function_name != "sirius_read_parquet") {
-      return {};
-    }
-    if (lookup_connector(get, context) == nullptr || !is_untransformed_parquet_scan(get)) {
-      return {};
+#ifdef SIRIUS_ENABLE_VORTEX
+    auto const* vortex_bind = vortex_scan::validated_bind(context, get);
+    if (vortex_bind != nullptr) {
+      if (vortex_bind->remote_source || lookup_connector(get, context) == nullptr) { return {}; }
+      vortex_scan::require_bound_file_access(context, *vortex_bind);
+    } else
+#endif
+    {
+      auto const& function_name = get.function.GetName();
+      if (function_name != "read_parquet" && function_name != "parquet_scan" &&
+          function_name != "sirius_read_parquet") {
+        return {};
+      }
+      if (lookup_connector(get, context) == nullptr || !is_untransformed_parquet_scan(get)) {
+        return {};
+      }
     }
 
     std::size_t position = scan_ordinal;
@@ -231,13 +244,22 @@ op::dynamic_filter_domain_evidence evidence_for_column(
     auto const primary = column.GetPrimaryIndex();
     if (primary >= get.names.size() || primary >= get.returned_types.size()) { return {}; }
 
-    auto const files = resolve_parquet_scan_file_paths(
-      function_name.GetIdentifierName(), get.bind_data.get(), get.parameters);
     auto const scan_name = scan_source_names(get)[primary];
+    std::vector<std::shared_ptr<const scan_manager::pinned_entry>> entries;
+#ifdef SIRIUS_ENABLE_VORTEX
+    if (vortex_bind != nullptr) {
+      entries = registry.find_pinned_entries_for_vortex(*vortex_bind, columns);
+    } else
+#endif
+    {
+      auto const files = resolve_parquet_scan_file_paths(
+        get.function.GetName().GetIdentifierName(), get.bind_data.get(), get.parameters);
+      entries = registry.find_pinned_entries_for_parquet_files(files);
+    }
     // Every pin of one file set describes the same rows, so a declaration on any pin that holds
     // the column applies; pins that disagree on the row count supply no evidence.
     std::optional<op::dynamic_filter_domain_evidence> chosen;
-    for (auto const& entry : registry.find_pinned_entries_for_parquet_files(files)) {
+    for (auto const& entry : entries) {
       auto const evidence =
         pinned_column_evidence(*entry, column, scan_name, get.returned_types[primary]);
       if (!evidence) { continue; }

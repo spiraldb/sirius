@@ -105,7 +105,7 @@ void downgrade_executor::start()
   // Default the stream pool to GPU 0 for non-GPU tiers and skip per-thread
   // CUDA binding entirely (the stream is ordering metadata; host/disk work
   // is CPU-side).
-  {
+  if (!_stream_pool) {
     int device_id = 0;
     if (_space_id.tier == cucascade::memory::Tier::GPU && _memory_space) {
       device_id = _memory_space->get_device_id();
@@ -164,7 +164,8 @@ void downgrade_executor::stop()
   cancel_pending_requests();
   if (_pool) { _pool->stop(); }
   _pool.reset();
-  _stream_pool.reset();
+  // Residual Vortex imports may still need these streams when repositories are released.
+  // Keep the pool through stop/restart and destroy it with the executor after retirement.
   _paused.store(false);
 }
 

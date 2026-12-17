@@ -40,6 +40,11 @@ class split_validator {
 };
 std::shared_ptr<split_validator const> parquet_split_validator();
 std::shared_ptr<split_validator const> native_split_validator();
+#ifdef SIRIUS_ENABLE_VORTEX
+std::shared_ptr<split_validator const> vortex_split_validator(std::string path,
+                                                              std::string generation,
+                                                              uint64_t rows);
+#endif
 std::shared_ptr<split_validator const> combine_split_validators(
   std::vector<std::shared_ptr<split_validator const>>);
 std::shared_ptr<split_validator const> default_split_validator(materializer_kind);

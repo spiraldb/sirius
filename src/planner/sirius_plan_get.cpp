@@ -14,6 +14,10 @@
  * limitations under the License.
  */
 
+#ifdef SIRIUS_ENABLE_VORTEX
+#include "op/scan/vortex_gpu_ingestible.hpp"
+#endif
+
 #include "cudf/cudf_utils.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -985,13 +989,37 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
     }
   } else if (!marked_decline && sirius_state &&
              (compressed_materialization_on || dictionary_carrier_on)) {
-    auto const files = resolve_parquet_scan_file_paths(
-      op.function.GetName().GetIdentifierName(), op.bind_data.get(), op.parameters);
-    if (!files.empty()) {
-      pinned_owner = sirius_state->get_scan_manager().find_pinned_entry_for_parquet_files(files);
-      pinned       = pinned_owner.get();
+#ifdef SIRIUS_ENABLE_VORTEX
+    if (source->kind == sirius::op::scan::source_kind::vortex) {
+      auto const& bind = op.bind_data->Cast<vortex_scan::bind_data>();
+      vortex_scan::require_bound_file_access(context, bind);
+      auto entries =
+        sirius_state->get_scan_manager().find_pinned_entries_for_vortex(bind, column_ids);
+      if (!entries.empty()) {
+        pinned_owner = std::move(entries.front());
+        pinned       = pinned_owner.get();
+      }
+    } else
+#endif
+    {
+      auto const files = resolve_parquet_scan_file_paths(
+        op.function.GetName().GetIdentifierName(), op.bind_data.get(), op.parameters);
+      if (!files.empty()) {
+        pinned_owner = sirius_state->get_scan_manager().find_pinned_entry_for_parquet_files(files);
+        pinned       = pinned_owner.get();
+      }
     }
   }
+
+  // Vortex CPU bind accepts CPU-only siblings. Gate only the scan and filter
+  // columns before translating the schema into Sirius types.
+  duckdb::vector<sirius::logical_type> returned_types;
+#ifdef SIRIUS_ENABLE_VORTEX
+  if (source->kind == sirius::op::scan::source_kind::vortex) {
+    returned_types = sirius::op::scan::vortex_gpu_scan_types(
+      op.bind_data->Cast<sirius::vortex_scan::bind_data>(), column_ids);
+  }
+#endif
 
   auto physical_types            = scan_physical_schema(op,
                                              sirius_state.get(),
@@ -1428,11 +1456,12 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
                            op.estimated_cardinality);
   }
 
+  if (returned_types.empty()) returned_types = scan_returned_types(op.returned_types, column_ids);
   auto node = duckdb::make_uniq<sirius::op::sirius_physical_table_scan>(
     sirius::from_duckdb_vec(original_types),  // Use original types, not modified
     op.function,
     std::move(op.bind_data),
-    scan_returned_types(op.returned_types, column_ids),
+    std::move(returned_types),
     column_ids,
     duckdb::vector<std::size_t>(op.projection_ids.begin(), op.projection_ids.end()),
     std::move(source_names),

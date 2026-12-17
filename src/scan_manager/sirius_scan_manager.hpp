@@ -112,6 +112,10 @@ class preparation_ledger;
 class load_balancing_scan_batch_coalescer;
 }  // namespace sirius::scan_manager
 
+namespace sirius::vortex_scan {
+struct bind_data;
+}
+
 namespace sirius::planner {
 class query;
 }  // namespace sirius::planner
@@ -134,6 +138,8 @@ namespace sirius::scan_manager {
 class cache_entry_info {
  public:
   std::vector<std::string> resolved_file_paths;  ///< parquet identity (file set)
+  std::string vortex_path;                       ///< canonical single-file Vortex identity
+  std::string vortex_generation;                 ///< immutable encoded-byte generation
   std::string catalog_name;                      ///< duckdb identity: catalog (attach alias)
   std::string schema_name;                       ///< duckdb identity: schema
   std::string table_name;                        ///< duckdb identity: table
@@ -247,8 +253,9 @@ struct pinned_entry {
   /// HOST-tier storage: one chunk per emitted batch in emission order, each
   /// holding all pinned columns. Every element is either a
   /// cucascade::host_data_representation (uncompressed) or a
-  /// sirius::compressed_host_representation (Simpatico-compressed) — a single
-  /// pinned table may mix the two, since compression is decided per chunk. The
+  /// sirius::compressed_host_representation (Simpatico-compressed), or an opaque
+  /// encoded_pin_representation (Vortex bytes) — a single
+  /// pinned table may mix storage forms, since compression is decided per chunk. The
   /// cached provider dispatches on the concrete type per chunk (slice() for the
   /// uncompressed form, select_columns() for the compressed form). Populated by
   /// @ref insert_pinned_entry_host.
@@ -262,6 +269,16 @@ struct pinned_entry {
   /// @ref insert_pinned_entry_device. Takes priority over data_batches_by_column
   /// (the plain, non-compression GPU pin path) when non-empty.
   std::vector<sirius::device_pin_chunk> device_chunks;
+  /// Vortex whole-column pins store ordinary cuDF columns with stable chunk
+  /// ordinals. Encoded blocks can compact rows inside the decoder and must
+  /// never receive these pin-order row identifiers.
+  [[nodiscard]] bool supports_late_materialization() const
+  {
+    return cache_info.vortex_path.empty() ||
+           (tier == cucascade::memory::Tier::GPU && device_chunks.empty() &&
+            !data_batches_by_column.empty());
+  }
+
   /// Chunk-major stored-column metadata, positional with the cached data:
   /// column_storage[c][i] records the carrier, pin-time native mapping, and
   /// narrowing marker for cached column i in chunk c. Recorded by the pin driver
@@ -526,6 +543,13 @@ class sirius_scan_manager {
   friend struct scan_manager_query_test;
 
  public:
+  /// The ioctx that serves @p path (see @c ioctx_for_path), for scans that open remote objects
+  /// themselves. Returns nullptr when no backend supports the path.
+  std::shared_ptr<cucascade::io::ioctx> io_context_for(std::string_view path)
+  {
+    return ioctx_for_path(path);
+  }
+
   /**
    * @brief Construct a new scan manager.
    *
@@ -913,6 +937,10 @@ class sirius_scan_manager {
   /// several names with different column sets, and the serve-time matcher may use any of them.
   [[nodiscard]] std::vector<std::shared_ptr<const pinned_entry>>
   find_pinned_entries_for_parquet_files(std::span<std::string const> resolved_file_paths) const;
+#ifdef SIRIUS_ENABLE_VORTEX
+  [[nodiscard]] std::vector<std::shared_ptr<const pinned_entry>> find_pinned_entries_for_vortex(
+    vortex_scan::bind_data const& bind, duckdb::vector<duckdb::ColumnIndex> const& columns) const;
+#endif
 
   /// @p planned, when set, is the S3 configuration to open with instead of the path's current one.
   parquet_bind_result describe_parquet(std::string const& uri,
@@ -1069,6 +1097,7 @@ class sirius_scan_manager {
     //! call outside the state mutex — it can block for as long as an in-flight read.
     //! Q drives provider close; external callers wait without excluding Q from drain.
     void drain() noexcept;
+    std::vector<std::function<void()>> io_cleanups;
 
     std::mutex execution_mutex;  // Start and retirement serialize around owned execution state.
     bool draining{false};        // Start admission is closed; provider close may still require Q.

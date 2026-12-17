@@ -713,7 +713,7 @@ detail::scan_operator_test_access::retained_assembly(
 std::vector<binding> scan_decode_bindings(gpu_ingestible const& ingestible,
                                           std::size_t output_width)
 {
-  if (!ingestible.output_assembly_is_leading_identity() ||
+  if (!ingestible.output_is_leading_prefix() ||
       output_width > ingestible.materialized_column_order().size()) {
     return {};
   }
@@ -804,6 +804,8 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::get_next_task_input
     scan_input->fused_scan                      = operator_options().fused_scan;
     scan_input->cached_view_possible            = cached_view_possible();
     scan_input->keep_compressed                 = passes_compressed_batches();
+    scan_input->synthesize_row_count =
+      scan_input->is_resident() && _ingestible->table_info().synthesizes_row_count();
     // Only this side knows a deferral is installed, and only a decode told before it runs can
     // report which rows it kept.
     scan_input->late_mat_wants_survivors = !deferred_output().empty();

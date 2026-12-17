@@ -17,6 +17,10 @@
 #include "planner/delim_cte_proof.hpp"
 
 #include "planner/connector_registry.hpp"
+#ifdef SIRIUS_ENABLE_VORTEX
+#include "vortex_scan/planner.hpp"
+#include "vortex_scan/vortex_table_function.hpp"
+#endif
 
 #include <duckdb/function/scalar_function.hpp>
 #include <duckdb/main/client_context.hpp>
@@ -44,14 +48,20 @@ namespace {
 using duckdb::LogicalOperator;
 using duckdb::LogicalOperatorType;
 
-// DuckDB counts only native tables as repeatable inputs. A Parquet file does not change while a
-// query reads it, so Sirius counts Parquet scans too.
+// DuckDB counts only native tables as repeatable inputs. A Parquet or local Vortex file does not
+// change while a query reads it, so Sirius counts those scans too.
 bool is_repeatable_scan(duckdb::LogicalGet const& get, duckdb::ClientContext& context)
 {
   if (get.GetTable()) { return true; }
   auto const* source = lookup_connector(get, context);
-  return source != nullptr &&
-         (source->function_name == "read_parquet" || source->function_name == "parquet_scan");
+  if (source == nullptr) { return false; }
+#ifdef SIRIUS_ENABLE_VORTEX
+  if (source->kind == op::scan::source_kind::vortex) {
+    auto const* bind = vortex_scan::validated_bind(context, get);
+    return bind != nullptr && !bind->remote_source;
+  }
+#endif
+  return source->function_name == "read_parquet" || source->function_name == "parquet_scan";
 }
 
 // DuckDB's HasPartitionedRecursiveReferences (delim_join_cte_rewriter.cpp).

@@ -67,9 +67,10 @@ class sirius_memory_reservation_manager : public cucascade::memory::memory_reser
   [[nodiscard]] static cucascade::memory::memory_space const* host_staging_space(
     cucascade::memory::memory_space const& space);
 
+  void restore_device_resources() noexcept;
+
  private:
   std::vector<runtime_stream_pool::registration> runtime_stream_pools_;
-  void restore_device_resources() noexcept;
 
   struct device_resource_registration {
     int device_id;

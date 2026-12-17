@@ -489,7 +489,7 @@ Readahead preparation makes an initial attempt, retries with synchronous evictio
 
 **Files:** `src/pin_table.hpp`, `src/pin_table.cpp`; pinned-entry storage + cache matching in `src/scan_manager/sirius_scan_manager.hpp` and `src/scan_manager/sirius_scan_manager.cpp`; zone-map capture and pruning in `src/scan_manager/pinned_chunk_stats.hpp` and `src/scan_manager/pinned_chunk_stats.cpp`; MVCC reconciliation in `src/op/scan/duckdb_mvcc_visibility.cpp`, `src/scan_manager/mvcc_mask_job.cpp`, `src/op/scan/duckdb_insert_delta.cpp`, and `src/scan_manager/insert_delta_job.cpp` (with their headers).
 
-The `pin_table` table function preloads data for later scans. It supports parquet and DuckDB sources, with the tiers described below.
+The `pin_table` table function preloads data for later scans. It supports Parquet, DuckDB, and local Vortex sources.
 
 ```sql
 CALL pin_table('/path/to/lineitem.parquet',
@@ -507,7 +507,19 @@ SELECT SUM(l_extendedprice * l_quantity)
 CALL unpin_table('lineitem');
 ```
 
-`format` is `parquet` or `duckdb`, resolved at bind time from an explicit parameter or inferred from the path extension. `tier` is `gpu` (columns in GPU device memory), `host` (columns in pinned host memory) or `parquet` (parquet sources only: caches undecoded column-chunk ranges for the selected columns, or all columns when `cols` is omitted; cache hits avoid fetching those ranges, but scans still decode them; requires `scan_manager.cache.mode: cucs`).
+`format` is `parquet`, `duckdb`, or `vortex`, resolved at bind time from an explicit parameter or inferred from the path extension. `tier` is `gpu` (columns in GPU device memory), `host` (columns in pinned host memory) or `parquet` (parquet sources only: caches undecoded column-chunk ranges for the selected columns, or all columns when `cols` is omitted; cache hits avoid fetching those ranges, but scans still decode them; requires `scan_manager.cache.mode: cucs`).
+
+A local `.vortex` file can be pinned on either the GPU or host tier. The default
+stores the encoded columns and decodes the query's projection on the GPU. Set
+`pin_table_compression = false` to store decoded columns and collect the same
+configured zone maps, narrow carriers, and uniqueness proofs as other materialized
+pins. The optional `compression` argument overrides the setting for one call.
+
+```sql
+CALL pin_table('events.vortex', name = 'events', tier = 'host',
+               cols = ['event_id', 'event_date'], compression = false);
+SELECT count(*) FROM sirius_read_vortex('events.vortex');
+```
 
 A `parquet` pin's residency is best-effort. The pin holds a live cache subscription, so the
 evictor and idle reclaim leave its chunks alone with `eviction: lru` and

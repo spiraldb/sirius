@@ -17,6 +17,9 @@
 #pragma once
 
 #include <compression/compression_converters.hpp>
+#ifdef SIRIUS_ENABLE_VORTEX
+#include "vortex_scan/encoded_pin.hpp"
+#endif
 #include <cucascade/cudf/builtin_converters.hpp>
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/cudf/host_data_representation.hpp>
@@ -63,6 +66,9 @@ class converter_registry {
     auto registry = std::make_unique<registry_type>();
     cucascade::register_builtin_converters(*registry);
     sirius::register_compression_converters(*registry);
+#ifdef SIRIUS_ENABLE_VORTEX
+    sirius::vortex_scan::register_encoded_pin_converter(*registry);
+#endif
     sirius::spill::register_chunked_spill_converters(*registry, copy_chunk_bytes);
     copy_chunk_bytes_ = copy_chunk_bytes;
     instance_         = std::move(registry);

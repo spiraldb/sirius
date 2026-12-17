@@ -430,9 +430,10 @@ It forces three cache settings into the effective config, overriding both `--con
 | `cache.eviction` | `lru` | `idle` drops a chunk the moment nothing reads it |
 | `cache.eviction_threshold_fraction` | `1.0` | the evictor should not start until the pool is full |
 
-Residency is held by keeping each file's datasource (and so its prefetching handle) alive until
-`unpin_table`. Passing `--pin parquet` is enough to trigger the config rewrite — `--profile` is
-not required.
+The runner keeps each file's datasource and prefetching handle alive until `unpin_table`.
+A Sirius cache reset clears Parquet pins, so the runner reinstalls the selected query or
+union pins after each reset, before timing the next query. Passing `--pin parquet` alone
+triggers the config rewrite.
 
 #### Profiles (`--profile`)
 
@@ -483,13 +484,19 @@ runner registers views over those keys.
 
 Key flags:
 - `--scale-factor SF` — dataset scale used to render Q11's `0.0001 / SF` threshold. Pass it explicitly; omission defaults to SF1 with a warning for rollout compatibility.
-- `--data-source parquet|duckdb|iceberg` — input source/format (default `parquet`). `parquet`: `--input` is a directory of TPC-H parquet files (scanned via `read_parquet` → `GPU_PARQUET_SCAN`). `duckdb`: `--input` is a single `.duckdb` file whose native tables are scanned via the GPU-native `seq_scan` → `GPU_DUCKDB_NATIVE_SCAN`. Works in all modes (incl. `nsys-profile`), and `--pin` works for both. (This is the harness's own 2-value flag — see the disambiguation note below, distinct from the legacy shell `--data-source`.) `iceberg`: `--input` is the `catalog.schema` of an Iceberg REST catalog and `--catalog-setup FILE` names a SQL file that attaches it (`CREATE SECRET ...; ATTACH ...`); the file holds credentials, so keep it outside the repository. It runs before Sirius is loaded, which keeps its statements out of `sirius.log`, so it cannot create `SIRIUS_S3` secrets. Needs the httpfs, avro and iceberg extensions installed. Serial runs without `--pin` or `--precmd` only.
+- `--data-source parquet|duckdb|iceberg|vortex` selects the input format.
+  - `parquet` (default) reads a local TPC-H directory or an S3 prefix via `read_parquet`.
+  - `duckdb` reads native tables from a single `.duckdb` file via `seq_scan`. Both Parquet and DuckDB support pinning and external profiling.
+  - `iceberg` reads an Iceberg REST catalog. Pass `catalog.schema` to `--input` and an attachment script to `--catalog-setup FILE`. Keep this file outside the repository because it holds credentials. It runs before Sirius loads, so its statements stay out of `sirius.log` and it cannot create `SIRIUS_S3` secrets. Install the httpfs, avro and iceberg extensions. Use serial runs without `--pin` or `--precmd`.
+  - `vortex` reads `<table>.vortex`, `<table>_*.vortex`, or `<table>/*.vortex` from a local TPC-H directory. GPU and host pins require one Vortex file per table.
 - `--engine gpu|cpu|both` — which engine to benchmark.
 - `--iterations N` — per-query iteration count.
 - `--profile cold|lukewarm|hot` (optional) — cache state to measure; see "Profiles" above. When given it overrides `cache.mode` / `cache.eviction` in `--config`; when omitted the config is left alone.
 - `--queries 1,3,6-10` — subset selection.
-- `--pin gpu|host|none` — Sirius cache pre-load tier. Both `gpu` and `host` are supported; `host` converts the pinned table into NUMA-local pinned host memory. Any other tier throws `NotImplementedException` at bind time (`src/sirius_extension.cpp:811-813`).
-- `--compression-plan-dir <dir>` — per-table Simpatico plan files for the pins (requires `--pin gpu|host`). The runner sets no compression state of its own: pins compress under the engine's `pin_table_compression` setting (on by default; turn it off in the `--config` YAML or with `SIRIUS_PRE_SQL`), and without this flag their plans are selected automatically. Confirm engagement by grepping the run's logs for `chunk(s) compressed`.
+- `--pin gpu|host|parquet|none` selects the Sirius preload tier. The `parquet` tier caches undecoded column chunks and requires Parquet input.
+- `--pin-compression` forces encoded Vortex pins, even for small GPU pins. `--no-pin-compression` forces decoded pins. Omit both to use the engine's compression setting and automatic GPU size threshold.
+- `--pin-scope query|union` selects per-query pins or one pin set covering all selected queries. Grouped runs default to query scope, and sequential and concurrent runs default to union scope.
+- `--compression-plan-dir <dir>` supplies per-table Simpatico plans for `--pin gpu|host`. Without a directory, the engine selects plans automatically for compressed Parquet pins. Check the run logs for `chunk(s) compressed`.
 - `--validation` — compare GPU vs CPU after timing. Row output compares `result.txt` exactly first, then allows `abs_tol=1e-10` on float columns. Parquet output requires matching schemas and exact row multisets; see [Parquet output](../../docs/super-sirius/parquet-output.md). Requires `--engine both`.
 - `--precmd none|nsys|gdb` — normal in-process execution, per-query Nsight Systems capture, or per-query batch-mode GDB with an automatic all-thread crash backtrace. External runners require `--engine gpu` and are incompatible with `--profile`, `--validation`, and `--duckdb-profiling`.
 - `--query-timeout N` — per-query subprocess timeout for the `nsys` and `gdb` runners (default 90s).
@@ -498,11 +505,10 @@ Key flags:
 
 #### `--data-source parquet | duckdb | duckdb-native` (shell runners — scan path)
 
-> **Two flags, same name.** This `--data-source` belongs to the **legacy shell**
-> orchestrator `benchmark_and_validate.sh` and is 3-value (`parquet`, `duckdb`,
-> `duckdb-native` — the last a redundant alias of `duckdb`). The Python harness
-> `performance_test.py` has its **own** 2-value `--data-source` (`parquet`,
-> `duckdb`), documented above. They are independent flags on independent tools.
+> **Two flags, same name.** The legacy shell runner `benchmark_and_validate.sh`
+> accepts `parquet`, `duckdb`, and `duckdb-native` (an alias for `duckdb`).
+> The Python runner `performance_test.py` accepts `parquet`, `duckdb`, `iceberg`,
+> and `vortex` for its own `--data-source` flag.
 
 `benchmark_and_validate.sh --data-source` selects which engine scan path is exercised:
 

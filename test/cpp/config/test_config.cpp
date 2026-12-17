@@ -255,3 +255,27 @@ TEST_CASE("Parquet output configuration validates codec and unknown options with
   REQUIRE_THROWS(
     parsed_sirius_config::from_node(YAML::Load("sirius: {output: {parquet: {file_size: 10}}}")));
 }
+
+TEST_CASE("Vortex configuration validates bounds and invariants without hardware",
+          "[config_opt][vortex_config]")
+{
+  auto defaults = parsed_sirius_config::from_node(YAML::Load("sirius: {}"));
+  CHECK_FALSE(defaults.get_vortex_config().log_level.has_value());
+  CHECK(defaults.get_vortex_config().remote_concurrency == 32);
+  CHECK(defaults.get_vortex_config().max_logical_read_bytes == (512ULL << 20));
+  CHECK(defaults.get_vortex_config().max_live_read_bytes == (2ULL << 30));
+
+  auto configured = parsed_sirius_config::from_node(YAML::Load(
+    "sirius: {vortex: {log_level: 3, remote_concurrency: 16, max_logical_read_bytes: 256MiB, "
+    "max_live_read_bytes: 1GiB}}"));
+  CHECK(configured.get_vortex_config().log_level == 3);
+  CHECK(configured.get_vortex_config().remote_concurrency == 16);
+  CHECK(configured.get_vortex_config().max_logical_read_bytes == (256ULL << 20));
+  CHECK(configured.get_vortex_config().max_live_read_bytes == (1ULL << 30));
+
+  REQUIRE_THROWS(parsed_sirius_config::from_node(YAML::Load("sirius: {vortex: {log_level: 6}}")));
+  REQUIRE_THROWS(
+    parsed_sirius_config::from_node(YAML::Load("sirius: {vortex: {remote_concurrency: 64}}")));
+  REQUIRE_THROWS(parsed_sirius_config::from_node(
+    YAML::Load("sirius: {vortex: {max_logical_read_bytes: 2GiB, max_live_read_bytes: 1GiB}}")));
+}

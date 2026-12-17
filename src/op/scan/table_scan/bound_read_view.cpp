@@ -14,10 +14,13 @@
  * limitations under the License.
  */
 
-#include "op/scan/table_scan/bound_read_view.hpp"
+#ifdef SIRIUS_ENABLE_VORTEX
+#include "vortex_scan/vortex_table_function.hpp"
+#endif
 
 #include "exec/stream_plan_bindings.hpp"
 #include "helper/type_conversions.hpp"
+#include "op/scan/table_scan/bound_read_view.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "planner/connector_registry.hpp"
 #include "sirius_registration.hpp"
@@ -384,6 +387,16 @@ bound_read_view capture(capture_input input, duckdb::ClientContext& context)
                                                attached.GetStorageManager().GetDBPath()};
     view.provider      = provider_borrow{
       context.transaction.GetActiveQuery(), view.transaction_id, &context, &table.GetStorage()};
+#ifdef SIRIUS_ENABLE_VORTEX
+  } else if (source->kind == source_kind::vortex) {
+    auto const& data     = input.bind_data->Cast<vortex_scan::bind_data>();
+    paths                = {std::span<std::string const>{&data.path, 1}, {}};
+    path_info            = analyze_paths(paths);
+    identity.bound_types = data.types;
+    identity.bound_names = data.names;
+    identity.selector    = data.source_generation();
+    identity.data_view   = file_inventory{1};
+#endif
   } else if (source->kind == source_kind::stream_source) {
     auto const* typed = dynamic_cast<exec::stream_source_bind_data const*>(input.bind_data);
     if (!typed) throw std::runtime_error("stream capture has no stream_source_bind_data");

@@ -16,6 +16,11 @@
 
 #include "planner/sirius_physical_plan_generator.hpp"
 
+#ifdef SIRIUS_ENABLE_VORTEX
+#include "op/scan/table_scan/split_validation.hpp"
+#include "op/scan/vortex_gpu_ingestible.hpp"
+#endif
+
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
 #include "duckdb/common/multi_file/multi_file_states.hpp"
@@ -229,7 +234,7 @@ bool is_nested_logical_type(duckdb::LogicalType const& type)
 {
   auto const id = type.id();
   return duckdb::StructType::IsStruct(id) || id == duckdb::LogicalTypeId::LIST ||
-         id == duckdb::LogicalTypeId::MAP;
+         id == duckdb::LogicalTypeId::ARRAY || id == duckdb::LogicalTypeId::MAP;
 }
 
 // Install the S3 configuration this statement resolves for @p path and record it in @p info, so
@@ -1108,6 +1113,41 @@ build_duckdb_native_table_info(sirius::op::sirius_physical_table_scan& scan_op,
   return info;
 }
 
+#ifdef SIRIUS_ENABLE_VORTEX
+std::unique_ptr<sirius::op::scan::vortex_ingestible_table_info> build_vortex_table_info(
+  sirius::op::sirius_physical_table_scan& scan,
+  sirius::operator_params const& params,
+  duckdb::ClientContext& context)
+{
+  auto sirius_ctx = context.registered_state
+                      ? context.registered_state->Get<duckdb::SiriusContext>("sirius_state")
+                      : nullptr;
+  if (!sirius_ctx) {
+    throw duckdb::NotImplementedException("Vortex GPU scan requires a Sirius context");
+  }
+  auto sessions = sirius_ctx->get_vortex_sessions();
+  if (!sessions) { throw duckdb::NotImplementedException("Vortex CUDA session is unavailable"); }
+  std::vector<int> device_ids;
+  for (auto const* space :
+       sirius_ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU)) {
+    device_ids.push_back(space->get_device_id());
+  }
+  sirius::op::scan::check_vortex_gpu_devices(*sessions, device_ids);
+  auto info   = std::make_unique<sirius::op::scan::vortex_ingestible_table_info>();
+  auto copied = scan.bind_data->Copy();
+  info->bind.reset(static_cast<sirius::vortex_scan::bind_data*>(copied.release()));
+  info->sessions               = std::move(sessions);
+  info->context                = &context;
+  info->column_ids             = scan.column_ids;
+  info->projection_ids         = scan.projection_ids;
+  info->returned_types         = scan.returned_types;
+  info->output_arity           = scan.types.size();
+  info->approximate_batch_size = params.scan_task_batch_size;
+  if (scan.table_filters) { info->table_filters = scan.table_filters->Copy(); }
+  return info;
+}
+#endif
+
 gpu_scan_leaf_spec leaf_spec_of(const sirius::op::sirius_physical_table_scan& scan)
 {
   gpu_scan_leaf_spec spec;
@@ -1617,9 +1657,20 @@ void certify_table_scan(duckdb::unique_ptr<sirius::op::sirius_physical_operator>
   auto materializer_kind = sirius::op::scan::materializer_kind::parquet;
   if (entry->kind == sirius::op::scan::source_kind::duckdb_native) {
     materializer_kind = sirius::op::scan::materializer_kind::duckdb_native;
+  } else if (entry->kind == sirius::op::scan::source_kind::vortex) {
+    materializer_kind = sirius::op::scan::materializer_kind::vortex;
   } else if (entry->function_name == "iceberg_scan") {
     materializer_kind = sirius::op::scan::materializer_kind::iceberg;
   }
+  sirius::op::scan::materializer_contract_identity materializer{materializer_kind,
+                                                                entry->registry_profile};
+#ifdef SIRIUS_ENABLE_VORTEX
+  if (entry->kind == sirius::op::scan::source_kind::vortex) {
+    auto const& data = scan.bind_data->Cast<sirius::vortex_scan::bind_data>();
+    materializer.validator =
+      sirius::op::scan::vortex_split_validator(data.path, data.source_generation(), data.row_count);
+  }
+#endif
   scan.contract_id =
     sirius::op::scan::allocate_scan_contract(*scan.read_views,
                                              contract_provenance.window_id,
@@ -1628,7 +1679,7 @@ void certify_table_scan(duckdb::unique_ptr<sirius::op::sirius_physical_operator>
                                              scan.bound_view,
                                              std::move(columns),
                                              std::move(predicates),
-                                             {materializer_kind, entry->registry_profile},
+                                             std::move(materializer),
                                              scan.duckdb_types,
                                              scan.table_index);
   auto started = std::chrono::steady_clock::now();
@@ -2235,6 +2286,25 @@ duckdb::unique_ptr<op::sirius_physical_operator> lower_prepared_scan(
   add_admission_hint(spec, scan, params, context);
   return assemble_gpu_scan_leaf(std::move(ingestible), spec, params, mode, runtime.get());
 }
+
+#ifdef SIRIUS_ENABLE_VORTEX
+duckdb::unique_ptr<sirius::op::sirius_physical_operator> lower_vortex_scan(
+  sirius::op::sirius_physical_table_scan& scan,
+  sirius::operator_params const& op_params,
+  duckdb::ClientContext& context,
+  sirius::op::scan::dynamic_filter_apply_mode mode)
+{
+  auto sirius_ctx = context.registered_state
+                      ? context.registered_state->Get<duckdb::SiriusContext>("sirius_state")
+                      : nullptr;
+  return make_gpu_scan_leaf(build_vortex_table_info(scan, op_params, context),
+                            scan,
+                            op_params,
+                            mode,
+                            sirius_ctx.get(),
+                            context);
+}
+#endif
 
 duckdb::unique_ptr<sirius::op::sirius_physical_operator> lower_native_scan(
   sirius::op::sirius_physical_table_scan& scan,

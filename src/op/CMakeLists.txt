@@ -122,3 +122,7 @@ target_sources(
           scan/equality_delete_mask.cu)
 
 add_subdirectory(scan/arrow)
+
+if(SIRIUS_ENABLE_VORTEX)
+  target_sources(sirius_objects PRIVATE scan/vortex_gpu_ingestible.cpp)
+endif()

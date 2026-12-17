@@ -16,6 +16,14 @@
 
 #include "scan_manager/sirius_scan_manager.hpp"
 
+#include "data/encoded_pin_representation.hpp"
+
+#include <duckdb/common/arrow/arrow.hpp>
+#ifdef SIRIUS_ENABLE_VORTEX
+#include "op/scan/vortex_gpu_ingestible.hpp"
+#include "vortex_scan/encoded_pin.hpp"
+#endif
+
 #include "compression/decompression_pushdown_policy.hpp"
 #include "cudf/cudf_utils.hpp"
 #include "data/data_batch_utils.hpp"
@@ -88,9 +96,11 @@
 #include <latch>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -197,6 +207,7 @@ std::int64_t pinned_chunk_rows(pinned_entry const& entry, std::size_t index)
   if (!entry.device_chunks.empty()) {
     if (index >= entry.device_chunks.size()) { return 0; }
     auto const& chunk = entry.device_chunks[index];
+    if (chunk.encoded) { return chunk.encoded->num_rows(); }
     if (chunk.compressed) { return chunk.compressed->num_rows(); }
     return chunk.columns.empty() || !chunk.columns.front() ? 0 : chunk.columns.front()->size();
   }
@@ -264,6 +275,7 @@ struct cached_databatch_provider : public databatch_provider {
   void prepare_origin_annotation()
   {
     // Origins are pin metadata; query-local policy controls whether a ride is installed.
+    if (!_entry.supports_late_materialization()) { return; }
     // A scan that is not stamped looks exactly like one that is stamped and
     // never used, so each refusal says which one it was.
     auto const decline = [this](char const* why) {
@@ -318,9 +330,6 @@ struct cached_databatch_provider : public databatch_provider {
 
   databatch_provider::batch get_next_batch() override
   {
-    // The atomic cursor walks survivor positions, each mapping to a chunk
-    // index; positions past the survivors yield the insert-delta splits.
-    // The cursor hands out unique positions, so each split is moved out once.
     auto const cursor = _index.fetch_add(1);
     if (cursor >= _plan.survivor_chunk_indices.size()) {
       auto const delta_idx = cursor - _plan.survivor_chunk_indices.size();
@@ -332,25 +341,60 @@ struct cached_databatch_provider : public databatch_provider {
       out.preferred_device = delta.preferred_device;
       return out;
     }
-    auto const index = _plan.survivor_chunk_indices[cursor];
+    auto const index      = _plan.survivor_chunk_indices[cursor];
+    auto const converts   = chunk_needs_carrier_conversion(index);
+    auto const dest_bytes = converts ? conversion_destination_bytes_for_chunk(index) : 0;
+    auto const* encoded   = encoded_chunk(index);
     std::shared_ptr<cucascade::data_batch> data;
     std::vector<op::scan::applied_entry> decode_attached;
-    if (_entry.tier == cucascade::memory::Tier::GPU) {
+    if (encoded) {
+      auto projected = encoded->select_columns(_column_indices, _normalization_targets);
+      projected->set_decode_request(_pushdown_req);
+      if (!_pushdown_req.enable_fused_scan_filter || chunk_has_mvcc_mask(index))
+        projected->disable_row_selection();
+      if (_consumer && projected->supports_membership_selection()) {
+        auto snap = sirius::op::scan::snapshot_membership_probes(
+          _consumer->select_for_decode(_consumer->decode_bindings()), _column_indices.size());
+        if (projected->set_membership_probes(std::move(snap.probes), snap.generation)) {
+          decode_attached = std::move(snap.attached);
+        }
+      }
+      SIRIUS_DECOMPRESSION_PUSHDOWN_DIAG(
+        _pushdown_req.fused_scan.diagnostics,
+        "[vortex_pin] serve attached request: file='{}' tier={} chunk={} rows={} "
+        "slots={} has_equality={}",
+        _entry.cache_info.vortex_path,
+        _entry.tier == cucascade::memory::Tier::GPU ? "gpu" : "host",
+        index,
+        projected->num_rows(),
+        _pushdown_req.columns.size(),
+        projected->has_predicate_request());
+      data = cucascade::data_batch::make(get_next_batch_id(), std::move(projected));
+    } else if (_entry.tier == cucascade::memory::Tier::GPU) {
       data = get_device_databatch(index, decode_attached);
     } else if (_entry.tier == cucascade::memory::Tier::HOST) {
       data = get_host_databatch(index, decode_attached);
     }
     if (!data) { return {}; }
-    auto mask             = index < _mvcc_masks.size() ? _mvcc_masks[index] : mvcc_chunk_mask{};
-    auto const converts   = chunk_needs_carrier_conversion(index);
-    auto const dest_bytes = converts ? conversion_destination_bytes_for_chunk(index) : 0;
+    auto mask = index < _mvcc_masks.size() ? _mvcc_masks[index] : mvcc_chunk_mask{};
     databatch_provider::batch out{std::move(data), std::move(mask), converts, dest_bytes};
     out.origin          = origin_for(index);
     out.decode_attached = std::move(decode_attached);
+    if (encoded) out.preferred_device = encoded->decode_device_id();
     return out;
   }
 
  private:
+  encoded_pin_representation const* encoded_chunk(std::size_t index) const
+  {
+    if (_entry.tier == cucascade::memory::Tier::GPU)
+      return index < _entry.device_chunks.size() ? _entry.device_chunks[index].encoded.get()
+                                                 : nullptr;
+    if (_entry.tier == cucascade::memory::Tier::HOST && index < _entry.host_chunks.size())
+      return dynamic_cast<encoded_pin_representation const*>(_entry.host_chunks[index].get());
+    return nullptr;
+  }
+
   /// Shared by every batch this provider serves — the content is identical, and
   /// output column j is (*_origin_columns)[j]. Null when the scan is not
   /// stamped, which is what every consumer checks.
@@ -497,9 +541,15 @@ struct cached_databatch_provider : public databatch_provider {
 
   // True when scan normalization will cast the recorded stored @p carrier to @p target: the same
   // predicate normalize_physical_schema applies per column.
-  [[nodiscard]] bool will_convert(cudf::data_type carrier, cudf::data_type target) const
+  [[nodiscard]] bool will_convert(std::size_t chunk,
+                                  std::size_t field,
+                                  cudf::data_type carrier,
+                                  cudf::data_type target) const
   {
     if (carrier == target) { return false; }
+    if (auto const* encoded = encoded_chunk(chunk);
+        encoded && encoded->can_emit_native_decimal(field, target))
+      return false;
     return sirius::can_restore_to(carrier, target) ||
            (_has_physical_overrides && sirius::can_narrow_to(carrier, target));
   }
@@ -526,7 +576,9 @@ struct cached_databatch_provider : public databatch_provider {
       auto const entry_pos = _column_indices[sel];
       if (entry_pos >= chunk_meta.size()) { continue; }
       auto const target = target_for(sel);
-      if (target && will_convert(chunk_meta[entry_pos].carrier, *target)) { return true; }
+      if (target && will_convert(index, entry_pos, chunk_meta[entry_pos].carrier, *target)) {
+        return true;
+      }
     }
     return false;
   }
@@ -546,7 +598,9 @@ struct cached_databatch_provider : public databatch_provider {
       auto const entry_pos = _column_indices[sel];
       if (entry_pos >= chunk_meta.size()) { continue; }
       auto const target = target_for(sel);
-      if (!target || !will_convert(chunk_meta[entry_pos].carrier, *target)) { continue; }
+      if (!target || !will_convert(index, entry_pos, chunk_meta[entry_pos].carrier, *target)) {
+        continue;
+      }
       if (!cudf::is_fixed_width(*target)) { return 0; }
       std::size_t rows   = 0;
       bool has_null_mask = false;
@@ -554,7 +608,10 @@ struct cached_databatch_provider : public databatch_provider {
         if (!_entry.device_chunks.empty()) {
           if (index >= _entry.device_chunks.size()) { return 0; }
           auto const& chunk = _entry.device_chunks[index];
-          if (chunk.compressed) {
+          if (chunk.encoded) {
+            rows          = static_cast<std::size_t>(chunk.encoded->num_rows());
+            has_null_mask = true;
+          } else if (chunk.compressed) {
             rows          = static_cast<std::size_t>(chunk.compressed->num_rows());
             has_null_mask = true;
           } else {
@@ -574,8 +631,13 @@ struct cached_databatch_provider : public databatch_provider {
         }
       } else {
         if (index >= _entry.host_chunks.size() || !_entry.host_chunks[index]) { return 0; }
-        if (auto const* compressed = dynamic_cast<sirius::compressed_host_representation const*>(
-              _entry.host_chunks[index].get())) {
+        if (auto const* encoded =
+              dynamic_cast<encoded_pin_representation const*>(_entry.host_chunks[index].get())) {
+          rows          = static_cast<std::size_t>(encoded->num_rows());
+          has_null_mask = true;
+        } else if (auto const* compressed =
+                     dynamic_cast<sirius::compressed_host_representation const*>(
+                       _entry.host_chunks[index].get())) {
           rows          = static_cast<std::size_t>(compressed->num_rows());
           has_null_mask = true;
         } else {
@@ -659,6 +721,11 @@ scan_filter_view extract_scan_filters(op::scan::ingestible_table_info const& inf
                dynamic_cast<op::scan::duckdb_native_ingestible_table_info const*>(&info)) {
     return {p->table_filters.get(), &p->column_ids};
   }
+#ifdef SIRIUS_ENABLE_VORTEX
+  if (auto const* v = dynamic_cast<op::scan::vortex_ingestible_table_info const*>(&info)) {
+    return {v->table_filters.get(), &v->column_ids};
+  }
+#endif
   return {};
 }
 
@@ -727,6 +794,7 @@ std::vector<cudf::data_type> physical_schema_of(op::sirius_physical_operator con
   std::size_t nulls = 0;
   if (!entry.device_chunks.empty()) {
     for (auto const& chunk : entry.device_chunks) {
+      if (chunk.encoded) { return std::nullopt; }
       if (chunk.compressed) {
         auto const compressed_nulls =
           compressed_chunk_null_count(*chunk.compressed, column_position);
@@ -768,6 +836,7 @@ std::vector<cudf::data_type> physical_schema_of(op::sirius_physical_operator con
   if (!entry.device_chunks.empty()) {
     return std::all_of(
       entry.device_chunks.begin(), entry.device_chunks.end(), [&](auto const& chunk) {
+        if (chunk.encoded) { return false; }
         if (chunk.compressed) {
           return compressed_chunk_null_count(*chunk.compressed, column_position).has_value();
         }
@@ -947,7 +1016,10 @@ late_mat_outcome install_late_materialization(op::scan::sirius_gpu_scan_operator
                                               bool serves_whole_chunks,
                                               std::size_t gpu_space_count)
 {
-  if (!scan_op.operator_options().enable_late_materialization) { return {}; }
+  if (!scan_op.operator_options().enable_late_materialization ||
+      !entry.supports_late_materialization()) {
+    return {};
+  }
   // An uninstalled deferral looks exactly like one that installed and did
   // nothing, so every refusal says which it was.
   auto const decline = [&scan_op](std::string_view why) {
@@ -1577,12 +1649,18 @@ sirius_scan_manager::~sirius_scan_manager()
   // Tear down the cache (which owns its buffer_pool).  shutdown_cache drains
   // in-flight IO before the pool is destroyed, so callbacks release their
   // chunks safely.
-  if (_io_ctx) { _io_ctx->shutdown_cache(); }
-  // Same drain for any path-routed ioctxs; their reactors stop when the
-  // shared_ptrs in _routed_io_ctxs are released (member destruction below).
+  if (_io_ctx) {
+    _io_ctx->shutdown_cache();
+    _io_ctx->shutdown();
+  }
+  // Stop path-routed workers explicitly: retained Vortex sources/prepared plans can
+  // outlive the manager. REST shutdown reports its final counters once, after the drain.
   std::lock_guard lk{_routed_io_ctxs_mtx};
   for (auto& [key, io_ctx] : _routed_io_ctxs) {
-    if (io_ctx) { io_ctx->shutdown_cache(); }
+    if (io_ctx) {
+      io_ctx->shutdown_cache();
+      io_ctx->shutdown();
+    }
   }
 }
 
@@ -1760,7 +1838,7 @@ void sirius_scan_manager::prepare_for_query(
   // need the deeper queue to keep the link busy — clamping them to the local
   // disk's depth starves the link — and take its strategy preference with it,
   // so budget and strategy describe the same backend.
-  {
+  auto start_readahead = [&] {
     std::vector<backend_readahead_policy> backend_policies;
     backend_policies.reserve(query_io_ctxs.size());
     for (auto const& io_ctx : query_io_ctxs) {
@@ -1792,7 +1870,7 @@ void sirius_scan_manager::prepare_for_query(
       state->readahead->prepare_for_query(query);
       state->readahead->start(plan.strategy);
     }
-  }
+  };
 
   std::vector<cached_assignment> cached_assignments;
   for (auto const& scan_op : query.get_scan_operators()) {
@@ -1803,6 +1881,11 @@ void sirius_scan_manager::prepare_for_query(
     // order vector), which would have let a repeated operator register its coalescer slot
     // twice and clobber itself.
     if (std::ranges::any_of(state->scans, [op](auto const& s) { return s.op == op; })) { continue; }
+    // Capture before source preparation can publish callbacks. Cleanup owns its
+    // lifetime domain independently of the operator/engine.
+    if (auto cleanup = op->get_ingestible().query_io_cleanup()) {
+      state->io_cleanups.push_back(std::move(cleanup));
+    }
     // Open the backend's connections before this operator's reads need them.
     // One path per operator, not per file: the backend warms per endpoint and
     // rate-limits itself, so the extra paths would only re-ask the same
@@ -1813,13 +1896,19 @@ void sirius_scan_manager::prepare_for_query(
         io_ctx->warmup(paths.front());
       }
     }
-    state->metadata_processor->register_pipeline(op, round_robin, state->readahead);
     // On a pinned-cache hit the coalescer serves this operator from a cached
     // batch_provider (process_cached_entries); skip the disk-reading
     // split_provider entirely so no read is issued for the cached scan. The
     // provider itself is built after the mask jobs run (below), so it can
     // take a copy of the entry's finished mask set.
-    if (auto assignment = try_match_cached_entry(op, *state)) {
+    auto assignment = try_match_cached_entry(op, *state);
+#ifdef SIRIUS_ENABLE_VORTEX
+    if (dynamic_cast<op::scan::vortex_ingestible_table_info const*>(
+          &op->get_ingestible().table_info())) {
+      vortex_scan::testing::observe_assignment(op->get_operator_id(), assignment.has_value());
+    }
+#endif
+    if (assignment) {
       cached_assignments.push_back(std::move(*assignment));
       state->scans.push_back({op, query_scan_manager_state::cached_scan{}});
       continue;
@@ -1876,15 +1965,6 @@ void sirius_scan_manager::prepare_for_query(
   if (state->scans.empty()) {
     SIRIUS_LOG_WARN(
       "[sirius_scan_manager::prepare_for_query] no GPU scan operators found in query");
-    // A configured readahead has already subscribed to the query event publisher and must
-    // remain alive until this query's cleanup. Keep that resource keyed by query id, but do
-    // not count it as active scan work (num_active_queries deliberately counts non-empty
-    // scan states). With no readahead there is nothing to tear down and reset(query_id) is a
-    // harmless no-op.
-    if (state->readahead) {
-      std::lock_guard lk{_query_states_mutex};
-      _query_states.emplace(query_id, std::move(state));
-    }
     return;
   }
 
@@ -2004,6 +2084,17 @@ void sirius_scan_manager::prepare_for_query(
                           delta_gpu_ids);
   }
 
+  // An otherwise resident pin can still need readahead for on-disk insert deltas.
+  auto const has_disk_scan = std::ranges::any_of(state->scans, [](auto const& scan) {
+    return std::holds_alternative<query_scan_manager_state::disk_scan>(scan.source);
+  });
+  auto const has_delta     = std::ranges::any_of(state->pending_insert_delta_jobs,
+                                             [](auto const& job) { return !job.bundles.empty(); });
+  if (has_disk_scan || has_delta) { start_readahead(); }
+  for (auto const& scan : state->scans) {
+    state->metadata_processor->register_pipeline(scan.op, round_robin, state->readahead);
+  }
+
   // Provider handoff, deferred to behind the mask run so ownership is a
   // sequential handoff instead of sharing: each matched op's provider takes
   // its own copy of its entry's completed set (slot-sized — word storage is
@@ -2117,6 +2208,12 @@ void sirius_scan_manager::prepare_for_query(
     // answer instead of values, and range conjuncts can drop rows while the
     // batch decodes rather than after it. The ingestible analysed its filter
     // once at bind; here it is only mapped onto the slots this entry serves.
+#ifdef SIRIUS_ENABLE_VORTEX
+    bool const vortex_fused =
+      dynamic_cast<op::scan::vortex_ingestible_table_info const*>(
+        &assignment.op->get_ingestible().table_info()) &&
+      vortex_scan::current_pin_integration_options(assignment.entry->tier).fused_filter;
+#endif
     auto const slot_map    = primary_index_by_slot(*assignment.entry, assignment.columns);
     auto const& ingestible = assignment.op->get_ingestible();
     auto pushdown_req      = sirius::op::build_pushdown_request(
@@ -2131,6 +2228,45 @@ void sirius_scan_manager::prepare_for_query(
         sirius::decompression_pushdown_scan{std::move(pushdown_req)}.without_row_selection();
       pushdown_req = unfiltered ? unfiltered->request() : sirius::pushdown_request{};
     }
+#ifdef SIRIUS_ENABLE_VORTEX
+    // A channel may publish later. Its existence, not its current contents, disables omission.
+    if (pushdown_req.enable_fused_scan_filter && vortex_fused && !assignment.op->consumer() &&
+        !assignment.entry->mvcc && pushdown_req.ranges_cover_whole_filter) {
+      if (auto const* ingestible = dynamic_cast<op::scan::vortex_gpu_ingestible const*>(
+            &assignment.op->get_ingestible())) {
+        auto const pure = ingestible->filter_only_column_ids();
+        for (std::size_t i = 0; i < slot_map.size() && i < pushdown_req.columns.size(); ++i)
+          pushdown_req.columns[i].filter_only =
+            std::find(pure.begin(), pure.end(), slot_map[i]) != pure.end() &&
+            pushdown_req.columns[i].range.has_value() && pushdown_req.columns[i].equals_any.empty();
+      }
+    }
+    if (auto const* info = dynamic_cast<op::scan::vortex_ingestible_table_info const*>(
+          &assignment.op->get_ingestible().table_info());
+        info && info->table_filters && !vortex_fused &&
+        vortex_scan::current_pin_integration_options(assignment.entry->tier).encoded_filters) {
+      auto functions = vortex_scan::pristine_string_functions(*info->context);
+      std::vector<::vortex::Expression> filters;
+      for (auto const& entry : *info->table_filters) {
+        auto const slot    = entry.GetIndex().GetIndex();
+        auto const* filter = &entry.Filter();
+        auto const& id     = info->column_ids.at(slot);
+        if (!filter || id.IsVirtualColumn() || id.HasChildren()) continue;
+        if (auto predicate = vortex_scan::translate_table_filter(
+              *filter, id.GetPrimaryIndex(), *info->bind, &functions))
+          filters.push_back(vortex_scan::make_filter(*predicate, *info->bind));
+      }
+      // Empty nested outputs need a recursive Arrow schema constructor. Keep the ordinary
+      // decode path for those projections until that boundary can create typed empty children.
+      bool const nested =
+        std::any_of(info->column_ids.begin(), info->column_ids.end(), [&](auto const& id) {
+          return !id.IsVirtualColumn() && info->bind->types.at(id.GetPrimaryIndex()).IsNested();
+        });
+      if (!nested && !filters.empty())
+        pushdown_req.vortex_filter =
+          std::make_shared<const ::vortex::Expression>(::vortex::expr::and_all(filters));
+    }
+#endif
     // Both halves of the deferral, installed before a single task runs. Read
     // the eligibility conditions here against prepare_origin_annotation's: the
     // scan side must substitute only for batches the provider stamps.
@@ -2863,20 +2999,24 @@ void sirius_scan_manager::query_scan_manager_state::drain() noexcept
     } catch (...) {  // Snapshot observation must not interrupt retirement.
     }
   }
-  if (!dispatcher) {
-    drained = true;
-    return;
+  if (dispatcher) {
+    dispatcher->request_stop();
+    dispatcher->wait_for_all();
   }
-  dispatcher->request_stop();
-  dispatcher->wait_for_all();
   if (metadata_processor) metadata_processor->close_all_slots();
   // Stop explicitly rather than relying on the destructor: the coalescer's
   // slots and in-flight splits may still own shared_ptr copies.
   if (readahead) { readahead->stop(); }
   readahead.reset();
+  for (auto& cleanup : io_cleanups) {
+    cleanup();
+  }
+  io_cleanups.clear();
   if (ledger) ledger->close();
-  for (auto const& entry : scans)
-    entry.op->get_ingestible().stop_preparation();
+  if (dispatcher) {
+    for (auto const& entry : scans)
+      entry.op->get_ingestible().stop_preparation();
+  }
   ledger.reset();
   drained = true;
 }
@@ -2968,6 +3108,12 @@ bool sirius_scan_manager::has_readahead_for_testing() const noexcept
 
 void sirius_scan_manager::reset_caches()
 {
+  {
+    std::lock_guard lock(_query_states_mutex);
+    if (!_query_states.empty()) {
+      throw std::logic_error("Cannot reset Sirius IO caches while query scan states are active");
+    }
+  }
   // A tier='parquet' pin is nothing but these retained datasources and the
   // chunks they hold in the cache we are about to destroy, and the teardown
   // reclaims those chunks whether or not a handle still points at them.  So
@@ -3193,12 +3339,44 @@ cache_entry_info cache_entry_info::from(const op::scan::ingestible_table_info& i
     ci.column_ids     = d->column_ids;
     ci.names          = aligned_column_names(d->names, d->column_ids);
   }
+#ifdef SIRIUS_ENABLE_VORTEX
+  else if (auto const* v = dynamic_cast<op::scan::vortex_ingestible_table_info const*>(&info)) {
+    if (v->bind->remote_source) return ci;  // Remote encoded pins are not implemented.
+    ci.vortex_path       = ::vortex::local_file_path(v->bind->path);
+    auto reader          = v->bind->retained_source
+                             ? v->bind->retained_source
+                             : vortex_scan::retained_host_source::open(ci.vortex_path);
+    ci.vortex_generation = reader->generation();
+    ci.column_ids        = v->column_ids;
+    ci.names             = aligned_column_names(v->bind->names, v->column_ids);
+  }
+#endif
   return ci;
 }
 
 std::vector<std::size_t> cache_entry_info::can_serve_with_columns(
   const op::scan::ingestible_table_info& other) const
 {
+#ifdef SIRIUS_ENABLE_VORTEX
+  if (auto const* v = dynamic_cast<op::scan::vortex_ingestible_table_info const*>(&other)) {
+    if (v->bind->remote_source) return {};
+    if (vortex_path.empty() || vortex_path != ::vortex::local_file_path(v->bind->path)) return {};
+    v->bind->validate_source();
+    auto reader = v->bind->retained_source ? v->bind->retained_source
+                                           : vortex_scan::retained_host_source::open(vortex_path);
+    reader->validate();
+    if (vortex_generation != reader->generation()) return {};
+    duckdb::vector<duckdb::ColumnIndex> requested;
+    for (auto const& id : v->column_ids) {
+      if (id.IsEmptyColumn()) continue;  // COUNT(*) uses the matched pin's row counts.
+      requested.push_back(id);
+    }
+    if (requested.empty())
+      return column_ids.empty() ? std::vector<std::size_t>{} : std::vector<std::size_t>{0};
+    return column_projection_for(requested, v->bind->names);
+  }
+#endif
+  if (!vortex_path.empty()) return {};
   // A parquet pin serves a parquet scan over the same file set; a duckdb pin
   // serves a duckdb scan over the same catalog.schema.table. A cache of one format
   // never serves a scan of the other — the identity check below falls through (a
@@ -3245,6 +3423,8 @@ bool cache_entry_info::matches_duckdb_table(std::string_view catalog,
 
 bool cache_entry_info::same_source_as(const cache_entry_info& other) const
 {
+  if (!vortex_path.empty() || !other.vortex_path.empty())
+    return vortex_path == other.vortex_path && vortex_generation == other.vortex_generation;
   // A DuckDB entry never matches a parquet entry.
   if (!table_name.empty() || !other.table_name.empty()) {
     return matches_duckdb_table(
@@ -3666,6 +3846,9 @@ namespace {
 /// representation (a host pin may mix compressed and uncompressed chunks).
 std::size_t pinned_host_chunk_rows(cucascade::idata_representation const& chunk)
 {
+  if (auto const* encoded = dynamic_cast<encoded_pin_representation const*>(&chunk)) {
+    return static_cast<std::size_t>(encoded->num_rows());
+  }
   return sirius::representation_num_rows(chunk).value_or(0);
 }
 
@@ -3780,7 +3963,9 @@ void sirius_scan_manager::insert_pinned_entry_device(
   validate_declared_unique_columns(cache_info, metadata);
   std::size_t new_num_rows = 0;
   for (auto const& chunk : chunks) {
-    if (chunk.compressed) {
+    if (chunk.encoded) {
+      new_num_rows += static_cast<std::size_t>(chunk.encoded->num_rows());
+    } else if (chunk.compressed) {
       new_num_rows += static_cast<std::size_t>(chunk.compressed->num_rows());
     } else if (!chunk.columns.empty() && chunk.columns.front()) {
       new_num_rows += static_cast<std::size_t>(chunk.columns.front()->size());
@@ -3799,7 +3984,7 @@ void sirius_scan_manager::insert_pinned_entry_device(
     column_count,
     kInsertContext,
     [&chunks](std::size_t chunk, std::size_t column) -> std::optional<cudf::data_type> {
-      if (chunks[chunk].compressed) { return std::nullopt; }
+      if (chunks[chunk].encoded || chunks[chunk].compressed) { return std::nullopt; }
       if (column >= chunks[chunk].columns.size() || !chunks[chunk].columns[column]) {
         return std::nullopt;
       }
@@ -4113,6 +4298,32 @@ sirius_scan_manager::find_pinned_entries_for_parquet_files(
   return matches;
 }
 
+#ifdef SIRIUS_ENABLE_VORTEX
+std::vector<std::shared_ptr<const pinned_entry>>
+sirius_scan_manager::find_pinned_entries_for_vortex(
+  vortex_scan::bind_data const& bind, duckdb::vector<duckdb::ColumnIndex> const& columns) const
+{
+  if (bind.remote_source) return {};
+  auto const path = ::vortex::local_file_path(bind.path);
+  bind.validate_source();
+  auto reader =
+    bind.retained_source ? bind.retained_source : vortex_scan::retained_host_source::open(path);
+  reader->validate();
+  auto const generation = reader->generation();
+  std::vector<std::shared_ptr<const pinned_entry>> entries;
+  std::lock_guard lock{_pinned_entries_mutex};
+  for (auto const& [name, entry] : _pinned_entries) {
+    auto const& info = entry->cache_info;
+    if (info.vortex_path == path && info.vortex_generation == generation &&
+        !info.column_projection_for(columns, bind.names).empty() &&
+        pinned_native_types_match_columns(*entry, columns, bind.types)) {
+      entries.push_back(entry);
+    }
+  }
+  return entries;
+}
+#endif
+
 void validate_column_storage_shape(pinned_column_storage_matrix const& matrix,
                                    std::size_t expected_chunks,
                                    std::size_t expected_columns,
@@ -4164,6 +4375,14 @@ void validate_pinned_entry_for_serving(pinned_entry const& entry,
                                     "pinned device entry",
                                     /*allow_empty=*/true);
       for (auto const& chunk : entry.device_chunks) {
+        if (chunk.encoded) {
+          if (chunk.compressed || !chunk.columns.empty() || !chunk.memory_space)
+            throw std::runtime_error("invalid encoded device pin chunk");
+          for (auto idx : selected_columns)
+            if (idx >= chunk.encoded->num_columns())
+              throw std::runtime_error("encoded pin missing column");
+          continue;
+        }
         if (chunk.compressed) { continue; }
         for (auto idx : selected_columns) {
           if (idx >= chunk.columns.size() || !chunk.columns[idx]) {
@@ -4217,6 +4436,10 @@ void validate_pinned_entry_for_serving(pinned_entry const& entry,
                                   /*allow_empty=*/true);
     for (auto const& chunk : entry.host_chunks) {
       if (!chunk) { throw std::runtime_error("pinned entry has a null host chunk"); }
+      if (auto const* encoded = dynamic_cast<encoded_pin_representation const*>(chunk.get())) {
+        for (auto idx : selected_columns)
+          if (idx >= encoded->num_columns()) throw std::runtime_error("encoded pin missing column");
+      }
     }
     return;
   }
@@ -4439,7 +4662,28 @@ std::optional<sirius_scan_manager::cached_assignment> sirius_scan_manager::try_m
     auto const& entry = *entry_ptr;
     // Identity + serviceability gate: empty when this cache cannot serve the scan
     // (wrong format / file-set / table, or missing a requested column).
-    if (entry.cache_info.can_serve_with_columns(table_info).empty()) { continue; }
+    auto service_columns = entry.cache_info.can_serve_with_columns(table_info);
+    if (service_columns.empty()) { continue; }
+#ifdef SIRIUS_ENABLE_VORTEX
+    if (auto const* v = dynamic_cast<op::scan::vortex_ingestible_table_info const*>(&table_info);
+        v && !pinned_native_types_match_columns(entry, v->column_ids, v->bind->types))
+      continue;
+#endif
+    // Encoded pins prepare Vortex decoder state on a particular GPU. The scheduler confines
+    // scan tasks to admitted devices, including tasks that carry a preferred-device hint.
+    if (!entry.cache_info.vortex_path.empty() && !state.active_gpu_ids.empty()) {
+      auto can_decode = [&](encoded_pin_representation const* rep) {
+        return !rep || std::ranges::find(state.active_gpu_ids, rep->decode_device_id()) !=
+                         state.active_gpu_ids.end();
+      };
+      if (!std::ranges::all_of(
+            entry.device_chunks,
+            [&](auto const& chunk) { return can_decode(chunk.encoded.get()); }) ||
+          !std::ranges::all_of(entry.host_chunks, [&](auto const& chunk) {
+            return can_decode(dynamic_cast<encoded_pin_representation const*>(chunk.get()));
+          }))
+        continue;
+    }
     // Check native types before strict MVCC handling so a type-mismatched pin is a clean cache
     // miss rather than an MVCC error or a hit under the wrong type.
     if (auto const* native_info =
@@ -4459,8 +4703,11 @@ std::optional<sirius_scan_manager::cached_assignment> sirius_scan_manager::try_m
       // Serve cached columns in the ingestible's materialized (disk-decode) order rather
       // than raw column_ids order, so post_filter_and_project's index-based filter and
       // projection bind to the same columns they would on the disk read path.
-      auto cols = gather_by_primary_index(entry.cache_info.column_ids,
-                                          op->get_ingestible().materialized_column_order());
+      bool const count_only = table_info.synthesizes_row_count();
+      auto cols = count_only
+                    ? service_columns
+                    : gather_by_primary_index(entry.cache_info.column_ids,
+                                              op->get_ingestible().materialized_column_order());
       if (cols.empty()) {
         throw std::runtime_error("materialized column set is not a subset of the cached columns");
       }
@@ -4600,6 +4847,13 @@ std::optional<sirius_scan_manager::cached_assignment> sirius_scan_manager::try_m
       SIRIUS_LOG_INFO("[sirius_scan_manager] assigned pinned entry '{}' to operator '{}'",
                       pinned_name,
                       op->get_operator_id());
+      // Only encoded pins synthesize a BOOL8 carrier for an empty projection. Decoded pins
+      // retain one column's row count until the Vortex post-serve step creates that carrier.
+      bool const encoded_pin =
+        (!entry.device_chunks.empty() && entry.device_chunks.front().encoded) ||
+        (!entry.host_chunks.empty() &&
+         dynamic_cast<encoded_pin_representation const*>(entry.host_chunks.front().get()));
+      if (count_only && encoded_pin) cols.clear();
       return cached_assignment{op, entry_ptr, std::move(cols), pinned_name, std::move(plan)};
     } catch (duckdb::InterruptException const&) {
       throw;

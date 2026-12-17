@@ -277,6 +277,9 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
     "z.spill", z.enable_spill_compression)("z.spill_min", z.spill_min_batch_bytes)(
     "z.spill_max", z.spill_max_compressed_fraction)("z.spill_reserve",
                                                     z.spill_encode_reserve_fraction);
+  auto const& vx = c.get_vortex_config();
+  d("vx.log", vx.log_level)("vx.remote_conc", vx.remote_concurrency)(
+    "vx.max_logical", vx.max_logical_read_bytes)("vx.max_live", vx.max_live_read_bytes);
   return d.str();
 }
 

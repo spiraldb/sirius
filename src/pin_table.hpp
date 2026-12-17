@@ -20,17 +20,42 @@
 
 #include <cudf/types.hpp>
 
+#include <cuda/stream_ref>
+
 #include <duckdb/common/types.hpp>
 #include <duckdb/common/vector.hpp>
 #include <duckdb/storage/statistics/base_statistics.hpp>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+namespace duckdb {
+
+struct PinTableArgs {
+  std::string path;
+  std::string tier;
+  std::string name;
+  std::optional<std::vector<std::string>> cols;
+  std::vector<std::string> declared_unique_columns;
+  /// Overrides pin_table_compression for this call. Vortex retains encoded file buffers
+  /// when enabled. Other formats use Simpatico when their compression policy qualifies.
+  std::optional<bool> compression;
+  /// Resolved at bind time: "parquet", "vortex" or "duckdb". Chosen from an explicit
+  /// `format` named parameter, else inferred from the path extension
+  /// (.parquet -> parquet, .vortex -> vortex, .db/.duckdb -> duckdb).
+  std::string format;
+  /// duckdb-native only: schema that contains the table named by `name`. Defaults
+  /// to "main"; the catalog search path (current/USE'd database) still applies.
+  std::string schema = "main";
+};
+
+}  // namespace duckdb
 
 namespace cudf {
 class table;
@@ -45,6 +70,7 @@ class idata_representation;
 namespace sirius {
 class compressed_host_representation;
 class compressed_device_representation;
+class encoded_pin_representation;
 }  // namespace sirius
 
 namespace cucascade::memory {
@@ -70,6 +96,7 @@ class host_pin_placement;
  *
  * For uncompressed storage, `carrier` is the stored cuDF type. For Simpatico-compressed storage,
  * it is the type passed to `compress_with_plan` and therefore reproduced by decompression.
+ * For Vortex-encoded storage, it is the native cuDF type produced by decoding the file schema.
  * `native` records the declared logical type's native cuDF mapping when available, otherwise the
  * decoded type. Planning uses it to validate narrow sidecars, and DuckDB cache serving uses it to
  * reject projected type drift. `dictionary_keys_bytes` marks a compressed column whose decode can
@@ -140,6 +167,13 @@ void validate_duckdb_pin_chunk(const op::scan::scan_info& batch,
 [[nodiscard]] cudf::data_type pin_native_type(cudf::data_type decoded_type,
                                               duckdb::LogicalType const* declared_type);
 
+// A producer keeps the device/stream valid while the sink reads and finalizes a batch.
+// Reading can be retried after relinquishing optional uniqueness buffers.
+using pin_batch_reader  = std::function<std::unique_ptr<cudf::table>()>;
+using pin_native_sink   = std::function<void(
+  pin_batch_reader const&, cucascade::memory::memory_space*, ::cuda::stream_ref)>;
+using pin_native_source = std::function<void(pin_native_sink const&)>;
+
 /// Per-pin materialization behavior, sampled from config at pin time.
 struct pin_materialization_options {
   expression_query_policy expression_policy;
@@ -153,6 +187,7 @@ struct pin_materialization_options {
   /// budget rather than a per-column allowance; 0 = a share of the GPU memory space's capacity
   /// (see @c late_mat::exact_uniqueness_byte_cap).
   std::uint64_t unique_exact_max_bytes = 0;
+  pin_native_source source;  ///< optional read-once source; empty drives the ingestible
 };
 
 /// Drive @p ingestible 's metadata walk + batch coalescer to completion on @p io_ctx,
@@ -262,6 +297,8 @@ struct device_pin_chunk {
   std::shared_ptr<sirius::compressed_device_representation> compressed;
   std::vector<std::shared_ptr<cudf::column>> columns;
   cucascade::memory::memory_space* memory_space{nullptr};
+  /// Encoded resident bytes, projected and decoded through the converter registry.
+  std::shared_ptr<encoded_pin_representation> encoded;
 };
 
 /// Result of driving a GPU-tier pin with optional Simpatico compression. Each

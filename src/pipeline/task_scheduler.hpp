@@ -128,6 +128,9 @@ class task_scheduler {
    */
   void stop();
 
+  /// Release queued task owners after all producers are stopped, retaining executor streams.
+  void release_stopped_tasks();
+
   /**
    * @brief Set the task creator reference
    *

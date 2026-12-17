@@ -112,6 +112,8 @@ class ingestible_table_info {
 
   virtual ~ingestible_table_info() = default;
   virtual bool allows_cached_rows() const { return true; }
+  /// A cached physical column supplies only the length of a synthetic COUNT(*) output.
+  virtual bool synthesizes_row_count() const { return false; }
 
   ingestible_table_info(ingestible_table_info const&)            = delete;
   ingestible_table_info& operator=(ingestible_table_info const&) = delete;
@@ -463,6 +465,7 @@ struct filtered_table {
   /// Bytes the cached batch behind a resident view stores, read through the lease @c table holds;
   /// zero on every other path.
   std::size_t stored_bytes{0};
+  std::vector<std::size_t> omitted_filter_columns;
   /// Additive during migration; a producer must qualify before this drives decisions.
   std::optional<scan_execution_record> execution;
   /// Present only while an internal positional consumer still needs reader survivors.

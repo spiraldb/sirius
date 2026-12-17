@@ -394,6 +394,8 @@ std::size_t gpu_pipeline_task_local_state::get_estimated_bytes_to_materialize_in
     const bool cross_space = target_space && ro.get_memory_space() &&
                              ro.get_memory_space()->get_id() != target_space->get_id();
     if (ro.get_current_tier() == cucascade::memory::Tier::GPU && !cross_space) return 0;
+    // The scan working set includes encoded decode and upload memory.
+    if (dynamic_cast<sirius::encoded_pin_representation const*>(data)) return 0;
     return peak_materialization_bytes(data);
   }
 
@@ -1030,6 +1032,14 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
   info.had_history                = peak_opt.has_value();
   info.exclude_from_history       = exclude_from_history;
 
+  bool encoded_scan = false;
+  if (scan_input && input_resident) {
+    if (auto batch = scan_input->get_cached_batch()) {
+      auto ro = batch->to_read_only();
+      encoded_scan =
+        dynamic_cast<sirius::encoded_pin_representation const*>(ro.get_data()) != nullptr;
+    }
+  }
   if (peak_opt.has_value()) {
     info.peak_memory_estimate = *peak_opt;
     // pipeline_memory_history may estimate below the current fresh batch's known decode working
@@ -1055,6 +1065,10 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
     info.peak_memory_estimate =
       (max_estimate > 0) ? max_estimate : memory::saturating_mul(input_basis, 2);
   }
+
+  // History cannot lower an encoded scan below its known incremental decode/upload peak.
+  if (encoded_scan)
+    info.peak_memory_estimate = std::max(info.peak_memory_estimate, working_set_bytes);
 
   auto const normal_reservation =
     memory::saturating_add(info.peak_memory_estimate, bytes_to_materialize);

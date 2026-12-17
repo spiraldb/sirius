@@ -122,6 +122,12 @@ if(SIRIUS_ENABLE_MELD_UNITS)
     $<BUILD_INTERFACE:MeldBuiltinLowering>
     $<BUILD_INTERFACE:MeldBuiltinExecution>)
 endif()
+if(SIRIUS_ENABLE_VORTEX)
+  list(APPEND SIRIUS_LINK_LIBRARIES CUDA::cuda_driver Vortex::cpp Vortex::cudf)
+  target_compile_definitions(sirius_core INTERFACE SIRIUS_ENABLE_VORTEX)
+  target_link_libraries(sirius_core INTERFACE $<BUILD_INTERFACE:Vortex::cpp>
+                                              $<BUILD_INTERFACE:Vortex::cudf>)
+endif()
 
 foreach(_target sirius_objects sirius_core sirius_shared)
   set_target_properties(${_target} PROPERTIES CXX_SCAN_FOR_MODULES OFF)

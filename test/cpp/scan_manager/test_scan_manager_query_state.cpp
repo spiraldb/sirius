@@ -49,6 +49,7 @@
 #include "utils/telemetry_utils.hpp"
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/table/table.hpp>
 
 #include <cucascade/memory/topology_discovery.hpp>
 #include <duckdb/catalog/catalog.hpp>
@@ -63,6 +64,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // Inject a format-neutral query-owner source before arm, without exposing a
@@ -1563,4 +1565,129 @@ TEST_CASE("shared providers preflight once per attempt with or without cached ro
     REQUIRE_FALSE(sm::scan_manager_query_test::contains(manager, id));
   }
   if (cached) manager.remove_pinned_entry("preflight_pin");
+}
+
+TEST_CASE("pinned-only scan orders skip readahead while cache misses retain it",
+          "[scan_manager][query_state][readahead]")
+{
+  auto config                = make_local_config();
+  config.max_readahead_scans = 4;
+  manager_fixture f(config);
+  auto& manager = f.manager;
+  auto cached   = make_query(sirius::make_query_id(1), "nation.parquet");
+  auto info     = sirius::scan_manager::cache_entry_info::from(
+    cached.operators.front()->get_ingestible().table_info());
+  // One resident empty chunk still emits a real cached split. Serving it must
+  // not open the file or need a scan_info/readahead worker.
+  constexpr cudf::data_type type{cudf::type_id::INT32};
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(cudf::make_empty_column(type));
+  std::vector<std::unique_ptr<cudf::table>> tables;
+  tables.push_back(std::make_unique<cudf::table>(std::move(columns)));
+  auto* gpu = sirius::scan_test_utils::get_space(*f.memory, cucascade::memory::Tier::GPU);
+  REQUIRE(gpu);
+  std::ignore = manager.insert_pinned_entry("idle_pin",
+                                            std::move(info),
+                                            std::move(tables),
+                                            {gpu},
+                                            {},
+                                            {},
+                                            {{sirius::pinned_column_storage_meta{type, false}}});
+  manager.prepare_for_query(*cached.query, false, {0});
+  CHECK_FALSE(manager.has_readahead_for_testing());
+  auto id = cached.query->query_id();
+  manager.start_preparation(id);
+  auto consumer      = std::async(std::launch::async, [&] {
+    auto& connector = cached.operators.front()->get_split_connector();
+    auto first      = connector.get_next_split();
+    return std::make_pair(std::move(first), connector.get_next_split());
+  });
+  auto [split, next] = f.collect(consumer, {id});
+  REQUIRE(split);
+  auto* input = dynamic_cast<scan::scan_operator_input*>(split->get());
+  REQUIRE(input);
+  CHECK_FALSE(input->has_scan_metadata());
+  CHECK_FALSE(next);
+  split.reset();
+  manager.reset(id);
+
+  // A different table misses the pin and must retain read-ahead, including
+  // when its budget was explicitly configured rather than supplied by a backend.
+  auto disk = make_query(sirius::make_query_id(2), "supplier.parquet");
+  manager.prepare_for_query(*disk.query, false, {0});
+  CHECK(manager.has_readahead_for_testing());
+  manager.reset(disk.query->query_id());
+}
+
+namespace {
+class cleanup_ingestible : public scan::parquet_gpu_ingestible {
+ public:
+  explicit cleanup_ingestible(std::shared_ptr<std::atomic<int>> calls, bool fail = false)
+    : parquet_gpu_ingestible(make_table_info("nation.parquet")),
+      _calls(std::move(calls)),
+      _fail(fail)
+  {
+  }
+  std::function<void()> query_io_cleanup() const override
+  {
+    return [calls = _calls]() noexcept { ++*calls; };
+  }
+  void ensure_metadata_prepared() override
+  {
+    if (_fail) throw std::runtime_error("injected source preparation failure");
+  }
+
+ private:
+  std::shared_ptr<std::atomic<int>> _calls;
+  bool _fail;
+};
+}  // namespace
+
+TEST_CASE("scan manager owns source cleanup through failed prepare and operator destruction",
+          "[scan_manager][query_state][io_cleanup]")
+{
+  fixture f;
+  sirius::exec::query_lifecycle_registry lifecycle;
+  sirius_scan_manager manager{lifecycle, make_local_config(), *f.memory, f.topology};
+  auto failed_calls = std::make_shared<std::atomic<int>>(0);
+  auto failed       = scan_query(sirius::make_query_id(101),
+                                 {std::make_shared<cleanup_ingestible>(failed_calls, true)});
+  CHECK_THROWS(manager.prepare_for_query(*failed.query, true, {}));
+  CHECK(*failed_calls == 1);
+  auto calls = std::make_shared<std::atomic<int>>(0);
+  auto live = scan_query(sirius::make_query_id(102), {std::make_shared<cleanup_ingestible>(calls)});
+  manager.prepare_for_query(*live.query, true, {});
+  CHECK_THROWS(manager.reset_caches());
+  auto id = live.query->query_id();
+  manager.start_preparation(id);
+  manager.quiesce(id);
+  live.query.reset();
+  live.operators.clear();  // The manager cleanup must not dereference this raw provider pointer.
+  manager.reset(id);
+  CHECK(*calls == 1);
+  manager.reset(id);
+  CHECK(*calls == 1);
+  CHECK_NOTHROW(manager.reset_caches());
+}
+
+TEST_CASE("scan manager closes query sources before cache teardown and preserves other queries",
+          "[scan_manager][query_state][io_cleanup]")
+{
+  fixture f;
+  auto a_calls = std::make_shared<std::atomic<int>>(0);
+  auto b_calls = std::make_shared<std::atomic<int>>(0);
+  auto a = scan_query(sirius::make_query_id(103), {std::make_shared<cleanup_ingestible>(a_calls)});
+  auto b = scan_query(sirius::make_query_id(104), {std::make_shared<cleanup_ingestible>(b_calls)});
+  {
+    sirius::exec::query_lifecycle_registry lifecycle;
+    sirius_scan_manager manager{lifecycle, make_local_config(), *f.memory, f.topology};
+    manager.prepare_for_query(*a.query, true, {});
+    manager.prepare_for_query(*b.query, true, {});
+    manager.start_preparation(b.query->query_id());
+    manager.reset(a.query->query_id());
+    CHECK(*a_calls == 1);
+    CHECK(*b_calls == 0);
+  }
+  CHECK(*a_calls == 1);
+  CHECK(*b_calls == 1);
 }

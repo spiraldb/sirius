@@ -53,6 +53,8 @@ include(cmake/sirius-duckdb-provider.cmake)
 
 include(cmake/sirius-dependencies.cmake)
 
+include(cmake/sirius-vortex.cmake)
+
 add_library(sirius_objects OBJECT)
 add_subdirectory(src)
 

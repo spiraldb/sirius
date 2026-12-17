@@ -14,6 +14,10 @@
  * limitations under the License.
  */
 
+#ifdef SIRIUS_ENABLE_VORTEX
+#include "vortex_scan/planner.hpp"
+#endif
+
 #include "duckdb/common/exception.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
@@ -60,6 +64,9 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalFilter& op)
     reject_nested_column_operation(*predicate, "a filter predicate");
   }
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan = create_plan(*op.children[0]);
+#ifdef SIRIUS_ENABLE_VORTEX
+  vortex_scan::fold_vortex_string_in(context, op, *plan);
+#endif
 
   // A filter that carries a projection map drops/reorders columns on its way out. When there is a
   // predicate to evaluate, fold that gather into the filter's select(): the predicate runs over the

@@ -17,6 +17,7 @@
 #include "scan_manager/late_mat_resolver.hpp"
 
 #include "compression/compressed_representation.hpp"
+#include "data/encoded_pin_representation.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 
 #include <cudf/column/column.hpp>
@@ -36,6 +37,7 @@ bool uses_device_chunks(pinned_entry const& entry) { return !entry.device_chunks
 /// Rows in one device_pin_chunk, whichever form it took.
 std::int64_t chunk_rows(sirius::device_pin_chunk const& chunk)
 {
+  if (chunk.encoded) { return chunk.encoded->num_rows(); }
   if (chunk.compressed) { return chunk.compressed->num_rows(); }
   if (chunk.columns.empty() || !chunk.columns.front()) { return 0; }
   return chunk.columns.front()->size();
@@ -49,7 +51,9 @@ std::optional<late_mat::pinned_table_layout> resolve_pinned_layout(
   auto entry_owner = origin.resolve();
   if (entry_owner == nullptr) { return std::nullopt; }
   auto const* entry = entry_owner.get();
-  if (entry->tier != cucascade::memory::Tier::GPU) { return std::nullopt; }
+  if (entry->tier != cucascade::memory::Tier::GPU || !entry->supports_late_materialization()) {
+    return std::nullopt;
+  }
 
   std::vector<std::int64_t> rows;
   if (uses_device_chunks(*entry)) {
@@ -79,7 +83,9 @@ std::optional<resolved_pinned_column> resolve_pinned_column(late_mat::column_ori
   auto entry_owner = origin.resolve();
   if (entry_owner == nullptr) { return std::nullopt; }
   auto const* entry = entry_owner.get();
-  if (entry->tier != cucascade::memory::Tier::GPU) { return std::nullopt; }
+  if (entry->tier != cucascade::memory::Tier::GPU || !entry->supports_late_materialization()) {
+    return std::nullopt;
+  }
 
   auto const& names = entry->cache_info.column_names();
   if (origin.column_pos >= names.size()) { return std::nullopt; }

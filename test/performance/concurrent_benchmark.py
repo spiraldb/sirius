@@ -138,10 +138,23 @@ def input_identity(args):
     if source.startswith("s3://"):
         return {"source": source, "verified": False}
     p = Path(source).resolve()
-    files = [p] if p.is_file() else sorted(p.rglob("*.parquet"))
+    if args.data_source == "vortex":
+        import performance_test as perf
+
+        files = []
+        for table in perf.TPCH_TABLES:
+            table_dir, fmt = perf.table_source(table, str(p), "vortex")
+            resolve = (
+                perf._resolve_vortex_files
+                if fmt == "vortex"
+                else perf._resolve_parquet_files
+            )
+            files.extend(Path(path).resolve() for path in resolve(table_dir, table))
+    else:
+        files = [p] if p.is_file() else sorted(p.rglob("*.parquet"))
     manifest = [
         (
-            str(f.relative_to(p) if f != p else f.name),
+            os.path.relpath(f, p) if f != p else f.name,
             f.stat().st_size,
             f.stat().st_mtime_ns,
         )
@@ -583,7 +596,9 @@ def run_phase(
                 con.execute(
                     f"CALL sirius_set_session_label('readonly_stream_{stream}')"
                 )
-            elif args.duckdb_profiling:
+            elif args.data_source == "vortex":
+                con.execute("SET gpu_execution=false")
+            if not use_gpu and args.duckdb_profiling:
                 con.execute("PRAGMA enable_profiling='json'")
                 con.execute("PRAGMA profiling_mode='detailed'")
             barrier.wait()
@@ -845,7 +860,11 @@ def run(spec):
     summaries, captures, references = {}, {}, {}
     # Only an initial drop is allowed; no worker ever resets shared cache or pins.
     perf.drop_os_cache(args.input, args.data_source)
-    s3_input = perf.S3Input(args.input) if perf.is_s3_input(args.input) else None
+    s3_input = (
+        perf.S3Input(args.input)
+        if args.data_source == "parquet" and perf.is_s3_input(args.input)
+        else None
+    )
     path = directory / "csv" / "concurrent_runtimes.csv"
     with path.open("w", newline="") as output:
         writer = csv.DictWriter(output, fieldnames=FIELDS)
@@ -873,6 +892,7 @@ def run(spec):
                             args.data_source,
                             s3_input.pin_globs() if s3_input else None,
                             queries=queries,
+                            pin_compression=args.pin_compression,
                         ),
                     )
                     pinned = True

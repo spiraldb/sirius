@@ -17,6 +17,7 @@
 #pragma once
 
 #include "compression/simpatico_compressed_representation.hpp"
+#include "data/encoded_pin_representation.hpp"
 #include "memory/size_arithmetic.hpp"
 #include "telemetry/data_batch_probe.hpp"
 
@@ -106,12 +107,14 @@ inline cudf::table_view get_cudf_table_view(const cucascade::read_only_data_batc
 /**
  * @brief Peak device bytes needed to materialize @p data on the GPU.
  *
- * nullptr returns zero. Simpatico keeps its physical payload live with the logical output; other
- * representations charge only logical bytes. Addition saturates.
+ * nullptr returns zero. Vortex reports its incremental decode/upload peak: resident pin
+ * allocations already hold their own reservation. Simpatico stages its payload with output.
  */
 inline std::size_t peak_materialization_bytes(const cucascade::idata_representation* data)
 {
   if (data == nullptr) { return 0; }
+  if (auto const* encoded = dynamic_cast<encoded_pin_representation const*>(data))
+    return encoded->decode_working_set_bytes();
   auto const logical_bytes = data->get_uncompressed_data_size_in_bytes();
   if (!is_simpatico_compressed_representation(data)) { return logical_bytes; }
   return memory::saturating_add(data->get_size_in_bytes(), logical_bytes);

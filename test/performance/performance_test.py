@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import ExitStack, contextmanager
 from datetime import date, datetime, time as dtime, timedelta
 from decimal import Decimal
 from urllib.parse import urlsplit
@@ -37,10 +38,14 @@ from queries import (
     scale_factor_metadata_value,
 )
 from tpch_pin_columns import (
+    _pin_call,
     emit_pin,
     emit_pin_all,
     emit_unpin,
     emit_unpin_all,
+    resolve_vortex_files as _resolve_vortex_files,
+    table_source,
+    union_columns_by_table,
 )
 
 
@@ -169,7 +174,7 @@ PARQUET_PIN_CACHE = {
 
 ENGINE_CHOICES = ("gpu", "cpu", "both")
 PIN_CHOICES = ("none", "gpu", "host", "parquet")
-DATA_SOURCE_CHOICES = ("parquet", "duckdb", "iceberg")
+DATA_SOURCE_CHOICES = ("parquet", "duckdb", "iceberg", "vortex")
 PRECMD_CHOICES = ("none", "nsys", "gdb")
 TPCH_TABLES = (
     "customer",
@@ -189,13 +194,6 @@ EXTENSION_PATH = os.path.join(
 )
 
 DUCKDB_BIN = os.path.join(REPO_ROOT, BUILD_PATH, "duckdb")
-
-S3_URI_PREFIX = "s3://"
-
-
-def is_s3_source(source):
-    """True when --input names an S3 prefix instead of a local directory."""
-    return str(source).lower().startswith(S3_URI_PREFIX)
 
 
 def _git_capture(args):
@@ -240,6 +238,8 @@ def setup_benchmark_dir(
     concurrency=1,
     concurrency_mode="identical",
     benchmark="tpch",
+    pin_scope="query",
+    pin_compression=None,
 ):
     """Create the benchmark output directory and return its paths.
 
@@ -301,6 +301,9 @@ def setup_benchmark_dir(
         "data_source": data_source,
         "queries": [query_name(q) for q in queries],
         "pin": pin,
+        "pin_scope": pin_scope,
+        "pin_compression": pin_compression,
+        "parquet_tables": os.environ.get("SIRIUS_PARQUET_TABLES", ""),
         "compression_plan_dir": PIN_COMPRESSION_PLAN_DIR,
         "precmd": precmd,
         # Keep this field while downstream report scripts migrate to `precmd`.
@@ -717,7 +720,11 @@ def drop_os_cache(source, data_source="parquet", workload=None):
     else:
         files = []
         for table in TPCH_TABLES:
-            files.extend(_resolve_parquet_files(source, table))
+            table_dir, table_format = table_source(table, source, data_source)
+            if table_format == "vortex":
+                files.extend(_resolve_vortex_files(table_dir, table))
+            else:
+                files.extend(_resolve_parquet_files(table_dir, table))
 
     os.sync()
     evicted = 0
@@ -745,7 +752,7 @@ def _resolve_parquet_files(parquet_dir, table, s3_input=None):
     return candidates
 
 
-def _build_views_sql(parquet_dir, s3_input=None):
+def _build_views_sql(parquet_dir, s3_input=None, *, data_source="parquet"):
     """Return CREATE OR REPLACE VIEW SQL for the 8 TPC-H tables.
 
     Each statement is terminated with `;\n`. Raises FileNotFoundError if any
@@ -754,8 +761,10 @@ def _build_views_sql(parquet_dir, s3_input=None):
     With S3Input, Boto3 discovers exact object keys and the view body lists
     those keys. This works for both Sirius and DuckDB's CPU httpfs baseline.
     """
-    if is_s3_source(parquet_dir) and s3_input is None:
-        root = str(parquet_dir).rstrip("/")
+    if is_s3_input(parquet_dir) and data_source == "vortex":
+        raise ValueError("--data-source vortex requires a local directory")
+    if is_s3_input(parquet_dir) and s3_input is None:
+        root = str(parquet_dir).rstrip("/").replace("'", "''")
         return (
             "\n".join(
                 f"CREATE OR REPLACE VIEW {table} AS SELECT * FROM "
@@ -767,15 +776,25 @@ def _build_views_sql(parquet_dir, s3_input=None):
 
     parts = []
     for table in TPCH_TABLES:
-        files = _resolve_parquet_files(parquet_dir, table, s3_input)
+        table_dir, table_format = table_source(table, parquet_dir, data_source)
+        files = (
+            _resolve_vortex_files(table_dir, table)
+            if table_format == "vortex"
+            else _resolve_parquet_files(table_dir, table, s3_input)
+        )
         if not files:
             raise FileNotFoundError(
-                f"No parquet files found for table '{table}' in {parquet_dir}"
+                f"No {table_format} files found for table '{table}' in {table_dir}"
             )
-        file_list = ",".join(_sql_literal(f) for f in files)
-        parts.append(
-            f"CREATE OR REPLACE VIEW {table} AS SELECT * FROM read_parquet([{file_list}]);"
-        )
+        if table_format == "vortex":
+            # sirius_read_vortex accepts one path, so preserve every resolved file.
+            scan_sql = " UNION ALL ".join(
+                f"SELECT * FROM sirius_read_vortex({_sql_literal(f)})" for f in files
+            )
+        else:
+            file_list = ",".join(_sql_literal(f) for f in files)
+            scan_sql = f"SELECT * FROM read_parquet([{file_list}])"
+        parts.append(f"CREATE OR REPLACE VIEW {table} AS {scan_sql};")
     return "\n".join(parts) + "\n"
 
 
@@ -831,7 +850,7 @@ def open_connection(
              s3:// bytes itself.
     """
     config = {"allow_unsigned_extensions": "true"}
-    s3_source = data_source != "duckdb" and is_s3_source(source)
+    s3_source = data_source != "duckdb" and is_s3_input(source)
     if s3_source and gpu_execution:
         # s3:// must resolve through Sirius's own sirius_httpfs, not DuckDB's
         # httpfs (which would autoload on the first s3:// bind and then serve the
@@ -846,7 +865,7 @@ def open_connection(
         if data_source == "iceberg":
             log(f"Opening DuckDB connection for the Iceberg catalog schema {source}")
         else:
-            log(f"Opening DuckDB connection over parquet dir {source}")
+            log(f"Opening DuckDB connection over {data_source} source {source}")
         con = duckdb.connect(
             workload.database(gpu_execution) if workload else ":memory:", config=config
         )
@@ -877,10 +896,12 @@ def _configure_connection(con, source, gpu_execution, data_source, s3_input, wor
 
     # Load Sirius before registering S3 views. GPU execution stays on while the
     # views bind: sirius_httpfs serves S3 only under gpu_execution=true.
-    if gpu_execution:
+    if gpu_execution or data_source == "vortex":
         log(f"Loading Sirius extension from {EXTENSION_PATH}")
         con.execute(f"LOAD {_sql_literal(EXTENSION_PATH)}")
         log("Sirius extension loaded")
+        if data_source == "vortex" and not gpu_execution:
+            con.execute("SET gpu_execution = false")
         if workload is not None:
             con.execute("SET enable_duckdb_fallback = false")
     elif s3_input is not None:
@@ -893,9 +914,11 @@ def _configure_connection(con, source, gpu_execution, data_source, s3_input, wor
         log(f"Registering TPC-H views over catalog schema {source}")
         _execute_multi(con, _build_catalog_views_sql(source))
     elif data_source != "duckdb":
-        log("Registering benchmark parquet views")
+        log(f"Registering benchmark {data_source} views")
         views_sql = (
-            workload.views_sql() if workload else _build_views_sql(source, s3_input)
+            workload.views_sql()
+            if workload
+            else _build_views_sql(source, s3_input, data_source=data_source)
         )
         for stmt in views_sql.split(";\n"):
             stmt = stmt.strip()
@@ -1073,9 +1096,14 @@ def _run_one(
         # Readback is outside query/export timing and must use the CPU reader.
         if use_gpu:
             con.execute("SET gpu_execution = false")
-        metadata = export_metadata(
-            con, directory, rows, writer.parquet_compression, require_gpu=use_gpu
-        )
+        try:
+            metadata = export_metadata(
+                con, directory, rows, writer.parquet_compression, require_gpu=use_gpu
+            )
+        finally:
+            # The next pin may expand an S3 glob before time_query runs again.
+            if use_gpu:
+                con.execute("SET gpu_execution = true;")
         log(f"  Parquet output: {metadata}")
         writer.record(name, qnum, it, elapsed)
         return
@@ -1145,34 +1173,83 @@ def _record_failure(writer, benchmark_dir, name, qnum, it, exc, stage="query"):
         f.write(f"iter{it} {stage}: {type(exc).__name__}: {message}\n")
 
 
-def _pin_sql(writer, qnum, source, data_source, s3_input):
+@contextmanager
+def pinned_tables(
+    con, columns, source, data_source, pin_globs=None, *, pin_compression=None
+):
+    """Pin the requested columns and release each successfully pinned table on exit."""
+    loaded = []
+    try:
+        for table, cols in columns.items():
+            con.execute(
+                _pin_call(
+                    table,
+                    cols,
+                    source,
+                    data_source,
+                    pin_globs,
+                    pin_compression=pin_compression,
+                )
+            ).fetchall()
+            loaded.append(table)
+        yield
+    finally:
+        # Attempt every unpin even if one fails. Keep the original query/pin
+        # exception when unwinding; connection teardown is the final backstop.
+        errors = []
+        for table in reversed(loaded):
+            try:
+                con.execute(f"CALL unpin_table('{table}');").fetchall()
+            except Exception as exc:
+                errors.append(exc)
+                log(f"  Failed to unpin {table}: {exc}")
+        if errors and sys.exc_info()[0] is None:
+            raise errors[0]
+
+
+def _query_pins(con, writer, queries, source, data_source, s3_input):
     workload = getattr(writer, "workload", None)
-    if workload is not None and hasattr(workload, "pin_sql"):
-        return workload.pin_sql(qnum)
-    return emit_pin(
-        qnum, source, data_source, s3_input.pin_globs() if s3_input else None
+    if workload is not None:
+        columns = workload.union_columns(queries)
+        globs = workload.globs or None
+    else:
+        columns = union_columns_by_table(queries)
+        globs = s3_input.pin_globs() if s3_input else None
+    return pinned_tables(
+        con,
+        columns,
+        source,
+        data_source,
+        globs,
+        pin_compression=getattr(writer, "pin_compression", None),
     )
 
 
-def _unpin_sql(writer, qnum):
-    workload = getattr(writer, "workload", None)
-    if workload is not None and hasattr(workload, "unpin_sql"):
-        return workload.unpin_sql(qnum)
-    return emit_unpin(qnum)
+def _try_union_pins(
+    stack, con, writer, queries, source, data_source, s3_input, keep_going
+):
+    """On a recoverable union failure, let the caller pin individual queries."""
+    try:
+        stack.enter_context(
+            _query_pins(con, writer, queries, source, data_source, s3_input)
+        )
+        return True
+    except Exception as exc:
+        if not keep_going or len(queries) == 1 or _is_interrupt(exc):
+            raise
+        # pinned_tables has already released any partial pins.
+        log(f"  Union pin failed, retrying per query: {exc}")
+        return False
 
 
-def _pin_all_sql(writer, source, data_source, s3_input):
-    workload = getattr(writer, "workload", None)
-    if workload is not None and hasattr(workload, "pin_all_sql"):
-        return workload.pin_all_sql()
-    return emit_pin_all(source, data_source, s3_input.pin_globs() if s3_input else None)
-
-
-def _unpin_all_sql(writer):
-    workload = getattr(writer, "workload", None)
-    if workload is not None and hasattr(workload, "unpin_all_sql"):
-        return workload.unpin_all_sql()
-    return emit_unpin_all()
+def _reset_clears_pins(profile, pin):
+    # reset_sirius_cache discards Parquet subscriptions, including per-table overrides.
+    if not profile.get("reset_cache_between") or profile.get("drop_scope") == "none":
+        return False
+    return pin == "parquet" or any(
+        key.startswith("SIRIUS_PIN_TIER_") and tier == "parquet"
+        for key, tier in os.environ.items()
+    )
 
 
 def _flush_between_runs(con, profile, use_gpu, source, data_source, workload=None):
@@ -1207,6 +1284,7 @@ def run_grouped(
     pin_after_iteration=0,
     s3_input=None,
     keep_going=False,
+    pin_scope="query",
 ):
     """Per-query iterations back-to-back; one connection per engine. Pin per query.
 
@@ -1223,6 +1301,7 @@ def run_grouped(
         f"iterations back-to-back per query (drop_scope={drop_scope})"
     )
     pin_enabled = pin != "none"
+    renew_pins = _reset_clears_pins(profile, pin)
     for name, use_gpu in engine_modes:
         con = open_connection(
             source,
@@ -1232,77 +1311,109 @@ def run_grouped(
             workload=getattr(writer, "workload", None),
         )
         try:
-            for qnum in queries:
-                pinned = False
-                if drop_scope == "group":
-                    log(f"--- {query_name(qnum)} group flush engine={name} ---")
-                    _flush_between_runs(
-                        con,
-                        profile,
-                        use_gpu,
-                        source,
-                        data_source,
-                        getattr(writer, "workload", None),
-                    )
-                try:
-                    for it in range(iterations):
-                        if (
-                            pin_enabled
-                            and use_gpu
-                            and not pinned
-                            and it >= pin_after_iteration
-                        ):
-                            log(
-                                f"  Pinning tables for {query_name(qnum)} (from iter{it})"
-                            )
-                            pinned = True
-                            try:
-                                _execute_multi(
-                                    con,
-                                    _pin_sql(
-                                        writer, qnum, source, data_source, s3_input
-                                    ),
-                                )
-                            except Exception as exc:
-                                if not keep_going:
-                                    raise
-                                _record_failure(
-                                    writer, benchmark_dir, name, qnum, it, exc, "pin"
-                                )
-                                break
-                        log(f"--- {query_name(qnum)} iter{it} engine={name} ---")
-                        if drop_scope == "run":
-                            _flush_between_runs(
-                                con,
-                                profile,
-                                use_gpu,
-                                source,
-                                data_source,
-                                getattr(writer, "workload", None),
-                            )
-                        if not _run_one_or_record(
-                            keep_going,
-                            writer,
+            with ExitStack() as session_pins:
+                # A Parquet union lasts only until the next group or run reset.
+                use_union = pin_scope == "union"
+                shared_pins = False
+                for qnum in queries:
+                    pinned = shared_pins
+                    query_pins = ExitStack()
+                    if drop_scope == "group":
+                        log(f"--- {query_name(qnum)} group flush engine={name} ---")
+                        _flush_between_runs(
                             con,
-                            name,
-                            qnum,
-                            it,
+                            profile,
                             use_gpu,
-                            benchmark_dir,
-                            query_texts,
-                            duckdb_profiling,
-                            s3_input,
-                        ):
-                            break
-                finally:
-                    if pinned:
-                        log(f"  Unpinning tables for {query_name(qnum)}")
-                        try:
-                            _execute_multi(con, _unpin_sql(writer, qnum))
-                        except Exception as exc:
-                            if not keep_going or _is_interrupt(exc):
-                                raise
-                            log(f"  WARNING: unpin after {query_name(qnum)}: {exc}")
+                            source,
+                            data_source,
+                            getattr(writer, "workload", None),
+                        )
+                    try:
+                        for it in range(iterations):
+                            log(f"--- {query_name(qnum)} iter{it} engine={name} ---")
+                            if drop_scope == "run":
+                                if renew_pins and pinned:
+                                    query_pins.close()
+                                    pinned = False
+                                _flush_between_runs(
+                                    con,
+                                    profile,
+                                    use_gpu,
+                                    source,
+                                    data_source,
+                                    getattr(writer, "workload", None),
+                                )
+                            if (
+                                pin_enabled
+                                and use_gpu
+                                and not pinned
+                                and it >= pin_after_iteration
+                            ):
+                                log(
+                                    f"  Pinning tables for {query_name(qnum)} (from iter{it})"
+                                )
+                                pinned = True
+                                try:
+                                    if use_union:
+                                        # Once a union fails, renew only each query's own pins.
+                                        use_union = _try_union_pins(
+                                            query_pins if renew_pins else session_pins,
+                                            con,
+                                            writer,
+                                            queries,
+                                            source,
+                                            data_source,
+                                            s3_input,
+                                            keep_going,
+                                        )
+                                        shared_pins = use_union and not renew_pins
+                                    if not use_union:
+                                        query_pins.enter_context(
+                                            _query_pins(
+                                                con,
+                                                writer,
+                                                [qnum],
+                                                source,
+                                                data_source,
+                                                s3_input,
+                                            )
+                                        )
+                                except Exception as exc:
+                                    if not keep_going:
+                                        raise
+                                    _record_failure(
+                                        writer,
+                                        benchmark_dir,
+                                        name,
+                                        qnum,
+                                        it,
+                                        exc,
+                                        "pin",
+                                    )
+                                    break
+                            if not _run_one_or_record(
+                                keep_going,
+                                writer,
+                                con,
+                                name,
+                                qnum,
+                                it,
+                                use_gpu,
+                                benchmark_dir,
+                                query_texts,
+                                duckdb_profiling,
+                                s3_input,
+                            ):
+                                break
+                    finally:
+                        if pinned and not shared_pins:
+                            log(f"  Unpinning tables for {query_name(qnum)}")
+                            try:
+                                query_pins.close()
+                            except Exception as exc:
+                                if not keep_going or _is_interrupt(exc):
+                                    raise
+                                log(f"  WARNING: unpin after {query_name(qnum)}: {exc}")
         finally:
             log("Closing connection")
             workload = getattr(writer, "workload", None)
@@ -1328,8 +1439,9 @@ def run_sequential(
     pin_after_iteration=0,
     s3_input=None,
     keep_going=False,
+    pin_scope="union",
 ):
-    """Round-robin iterations; one connection per engine. Single union-pin at session start.
+    """Round-robin iterations on one connection per engine with query or union pins.
 
     profile['drop_scope'] places the cache flush: 'iteration' flushes once at
     the start of each round-robin pass (sequential), 'run' flushes before every
@@ -1341,6 +1453,8 @@ def run_sequential(
         f"iterations (drop_scope={drop_scope})"
     )
     pin_enabled = pin != "none"
+    renew_pins = _reset_clears_pins(profile, pin)
+    renew_per_run = renew_pins and drop_scope == "run"
     for name, use_gpu in engine_modes:
         con = open_connection(
             source,
@@ -1350,23 +1464,37 @@ def run_sequential(
             workload=getattr(writer, "workload", None),
         )
         failed = set()
+
+        def pin_for_query(qnum, session_pins, query_pins):
+            """Return whether a shared union remains pinned after this run."""
+            if pin_scope == "union":
+                active = [q for q in queries if q not in failed]
+                stack = query_pins if renew_per_run else session_pins
+                if _try_union_pins(
+                    stack,
+                    con,
+                    writer,
+                    active,
+                    source,
+                    data_source,
+                    s3_input,
+                    keep_going,
+                ):
+                    return not renew_per_run
+            query_pins.enter_context(
+                _query_pins(con, writer, [qnum], source, data_source, s3_input)
+            )
+            return False
+
         try:
-            pinned = False
-            try:
+            with ExitStack() as session_pins:
+                union_pinned = False
                 for it in range(iterations):
-                    if (
-                        pin_enabled
-                        and use_gpu
-                        and not pinned
-                        and it >= pin_after_iteration
-                    ):
-                        log(f"  Union-pinning all referenced tables (from iter{it})")
-                        _execute_multi(
-                            con, _pin_all_sql(writer, source, data_source, s3_input)
-                        )
-                        pinned = True
                     if drop_scope == "iteration":
                         log(f"--- iter{it} flush engine={name} ---")
+                        if renew_pins:
+                            session_pins.close()
+                            union_pinned = False
                         _flush_between_runs(
                             con,
                             profile,
@@ -1388,24 +1516,45 @@ def run_sequential(
                                 data_source,
                                 getattr(writer, "workload", None),
                             )
-                        if not _run_one_or_record(
-                            keep_going,
-                            writer,
-                            con,
-                            name,
-                            qnum,
-                            it,
-                            use_gpu,
-                            benchmark_dir,
-                            query_texts,
-                            duckdb_profiling,
-                            s3_input,
-                        ):
-                            failed.add(qnum)
-            finally:
-                if pinned:
-                    log("  Union-unpinning all referenced tables")
-                    _execute_multi(con, _unpin_all_sql(writer))
+                        with ExitStack() as query_pins:
+                            if (
+                                pin_enabled
+                                and use_gpu
+                                and not union_pinned
+                                and it >= pin_after_iteration
+                            ):
+                                try:
+                                    union_pinned = pin_for_query(
+                                        qnum, session_pins, query_pins
+                                    )
+                                except Exception as exc:
+                                    if not keep_going:
+                                        raise
+                                    _record_failure(
+                                        writer,
+                                        benchmark_dir,
+                                        name,
+                                        qnum,
+                                        it,
+                                        exc,
+                                        "pin",
+                                    )
+                                    failed.add(qnum)
+                                    continue
+                            if not _run_one_or_record(
+                                keep_going,
+                                writer,
+                                con,
+                                name,
+                                qnum,
+                                it,
+                                use_gpu,
+                                benchmark_dir,
+                                query_texts,
+                                duckdb_profiling,
+                                s3_input,
+                            ):
+                                failed.add(qnum)
         finally:
             log("Closing connection")
             workload = getattr(writer, "workload", None)
@@ -1454,6 +1603,7 @@ def _build_precmd_temp_sql(
     data_source="parquet",
     result_format="rows",
     parquet_compression="snappy",
+    pin_compression=None,
 ):
     """Write the DuckDB SQL script for one external pre-command invocation.
 
@@ -1476,8 +1626,11 @@ def _build_precmd_temp_sql(
     # directly (its native tables are already present), so no view scaffolding is
     # needed. The 'views' timing marker is kept either way so timings.csv parsing
     # (which skips one 'views' row) stays uniform across sources.
+    pre_sql = os.environ.get("SIRIUS_PRE_SQL", "").strip()
+    if pre_sql:
+        parts.append(pre_sql.rstrip(";") + ";")
     if data_source != "duckdb":
-        parts.append(_build_views_sql(source).rstrip("\n"))
+        parts.append(_build_views_sql(source, data_source=data_source).rstrip("\n"))
     parts.append("INSERT INTO _timings VALUES (1, 'views', current_timestamp);")
 
     if pin != "none" and PIN_COMPRESSION_PLAN_DIR:
@@ -1486,12 +1639,9 @@ def _build_precmd_temp_sql(
             f"{_sql_literal(PIN_COMPRESSION_PLAN_DIR)};"
         )
 
-    pre_sql = os.environ.get("SIRIUS_PRE_SQL", "").strip()
-    if pre_sql:
-        parts.append(pre_sql.rstrip(";") + ";")
-
     if pin != "none":
-        parts.append(emit_pin(qnum, source, data_source))
+        pins = emit_pin(qnum, source, data_source, pin_compression=pin_compression)
+        parts.append(pins.rstrip())
 
     parts.append("SET gpu_execution = true;")
     # Open the nsys capture range BEFORE the first (cold) iteration so the cold
@@ -1545,7 +1695,7 @@ def _build_precmd_temp_sql(
     )
     WHERE seq > 0 AND step NOT LIKE 'iter_start_%'
     ORDER BY seq
-) TO '{timing_path}' (FORMAT CSV, HEADER);"""
+) TO {_sql_literal(timing_path)} (FORMAT CSV, HEADER);"""
     )
 
     with open(sql_path, "w") as f:
@@ -1665,6 +1815,7 @@ def run_nsys_profile(
                 data_source,
                 getattr(writer, "result_format", "rows"),
                 getattr(writer, "parquet_compression", "snappy"),
+                pin_compression=getattr(writer, "pin_compression", None),
             )
         nsys_output = os.path.join(qdir, "nsys")
         stdout_path = os.path.join(qdir, "nsys_stdout.txt")
@@ -1847,6 +1998,7 @@ def run_gdb(
             data_source,
             getattr(writer, "result_format", "rows"),
             getattr(writer, "parquet_compression", "snappy"),
+            pin_compression=getattr(writer, "pin_compression", None),
         )
         stdout_path = os.path.join(qdir, "gdb_stdout.txt")
 
@@ -2237,9 +2389,8 @@ def parse_args():
         "--input",
         type=str,
         required=True,
-        help="Input: a parquet directory (--data-source parquet; one .parquet "
-        "file or subdir per table), an s3://bucket/prefix parquet directory, "
-        "or a single .duckdb file (--data-source duckdb)",
+        help="A Parquet directory or s3:// prefix, a .duckdb file, an Iceberg "
+        "catalog.schema, or a local Vortex directory",
     )
     p.add_argument(
         "--catalog-setup",
@@ -2267,15 +2418,11 @@ def parse_args():
         choices=DATA_SOURCE_CHOICES,
         default="parquet",
         help=(
-            "Input data source/format: 'parquet' (a directory of TPC-H parquet "
-            "files scanned via read_parquet -> GPU_PARQUET_SCAN) or 'duckdb' (a "
-            "single .duckdb file whose native TPC-H tables are scanned via the "
-            "GPU-native seq_scan). Pinning works for both. 'iceberg' reads the TPC-H "
-            "tables of an attached Iceberg REST catalog: --input is its catalog.schema "
-            "and --catalog-setup attaches it; serial runs without pinning only. "
-            "NOTE: this is a "
-            "flag, distinct from the legacy benchmark_and_validate.sh --data-source "
-            "(which also has a redundant 'duckdb-native' alias). (default: parquet)"
+            "Choose 'parquet' (default) for read_parquet, 'duckdb' for native tables, "
+            "'iceberg' for an attached REST catalog (requires --catalog-setup and "
+            "serial execution without pinning), or 'vortex' for local .vortex files. "
+            "The legacy benchmark_and_validate.sh runner accepts only 'parquet', "
+            "'duckdb', and the 'duckdb-native' alias for 'duckdb'."
         ),
     )
     p.add_argument(
@@ -2394,11 +2541,19 @@ def parse_args():
         help=(
             "Pin TPC-H tables into the Sirius cache (Sirius-only). 'gpu' or "
             "'host' selects the cache tier; 'none' disables pinning. Pin is "
-            "per-query under the hot profile and a single union-pin at "
-            "session start under cold/lukewarm. 'parquet' pins the undecoded "
-            "column-chunk bytes into the pinned file cache instead of "
-            "materialising on the GPU, so it needs cache.mode='cucs' and "
+            "controlled by --pin-scope. 'parquet' pins the undecoded "
+            "column-chunk bytes into the Sirius prefetching cache instead of "
+            "materialising on the GPU, so it needs cache.mode='sirius' and "
             "--data-source parquet. (default: none)"
+        ),
+    )
+    p.add_argument(
+        "--pin-scope",
+        choices=("query", "union"),
+        help=(
+            "Pin each query's columns (query) or share the selected queries' columns "
+            "across the session (union). Defaults to union for sequential runs and "
+            "query for grouped runs and external profilers."
         ),
     )
     p.add_argument(
@@ -2412,6 +2567,12 @@ def parse_args():
             "pinned. Sirius-only; ignored with --pin none. (default: 0, pin "
             "immediately)"
         ),
+    )
+    p.add_argument(
+        "--pin-compression",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Select encoded or decoded Vortex pins, or override Simpatico compression of Parquet pins",
     )
     p.add_argument(
         "--compression-plan-dir",
@@ -2549,7 +2710,15 @@ def _main(args, workload=None):
         raise SystemExit(f"--scale-factor: {exc}") from exc
     source = args.input
     s3_input = None
-    if args.data_source == "duckdb":
+    if args.data_source == "vortex":
+        if is_s3_input(source) or not os.path.isdir(source):
+            raise SystemExit(
+                "--data-source vortex requires a local directory. "
+                "The benchmark does not support s3:// Vortex input."
+            )
+        if args.pin == "parquet":
+            raise SystemExit("--data-source vortex supports --pin gpu|host|none")
+    elif args.data_source == "duckdb":
         if is_s3_input(source):
             raise SystemExit("S3 --input currently supports --data-source parquet only")
         if not os.path.isfile(source):
@@ -2584,6 +2753,8 @@ def _main(args, workload=None):
             f"--data-source parquet requires --input to be a parquet directory "
             f"or an s3:// prefix; got {source!r}"
         )
+    if args.pin_after_iteration < 0:
+        raise SystemExit("--pin-after-iteration must be nonnegative")
     queries = workload.queries if workload else parse_query_spec(args.queries)
     engine_modes = resolve_engine_modes(args.engine)
     output_root = args.output or DEFAULT_OUTPUT_ROOT
@@ -2625,6 +2796,17 @@ def _main(args, workload=None):
             )
         PIN_COMPRESSION_PLAN_DIR = plan_dir
 
+    if args.pin_compression is not None:
+        if args.pin not in ("gpu", "host"):
+            raise SystemExit(
+                "--pin-compression and --no-pin-compression require --pin gpu|host"
+            )
+        setting = "true" if args.pin_compression else "false"
+        pre_sql = os.environ.get("SIRIUS_PRE_SQL", "").rstrip("; ")
+        os.environ["SIRIUS_PRE_SQL"] = (
+            f"{pre_sql};SET pin_table_compression = {setting};"
+        )
+
     if s3_input is not None and args.pin != "none":
         s3_input.pin_globs()  # fail before launching a benchmark if pinning is ambiguous
 
@@ -2642,6 +2824,10 @@ def _main(args, workload=None):
         log("WARNING: --nsys-profile is deprecated; use --precmd nsys")
         precmd = "nsys"
     uses_precmd = precmd != "none"
+    if uses_precmd and args.pin_scope == "union":
+        raise SystemExit(
+            "--pin-scope union requires the in-process runner; --precmd opens a new process per query"
+        )
     if uses_precmd:
         if args.engine != "gpu":
             raise SystemExit(f"--precmd {precmd} requires --engine gpu")
@@ -2698,6 +2884,23 @@ def _main(args, workload=None):
             "reset_cache_between": True,
             "summary": f"mode={args.mode}: {mode_props['summary']}",
         }
+    if uses_concurrent_runner(args) and args.pin_scope == "query":
+        raise SystemExit("concurrent runs require --pin-scope union")
+    pin_scope = args.pin_scope or (
+        "union"
+        if uses_concurrent_runner(args)
+        or (profile["ordering"] == "sequential" and not uses_precmd)
+        else "query"
+    )
+    if (
+        pin_scope == "union"
+        and profile["ordering"] == "grouped"
+        and args.pin_after_iteration
+    ):
+        raise SystemExit(
+            "grouped runs with --pin-scope union pin before the first query; "
+            "--pin-after-iteration must be 0"
+        )
     cache_overrides = {} if uses_precmd else cache_overrides_for(args.profile, args.pin)
     if not uses_precmd:
         label = args.mode or args.profile or "(unset)"
@@ -2740,6 +2943,8 @@ def _main(args, workload=None):
         concurrency=args.concurrency,
         concurrency_mode=args.concurrency_mode,
         benchmark=args.benchmark,
+        pin_scope=pin_scope,
+        pin_compression=args.pin_compression,
     )
     if workload is not None:
         log(f"Preparing {args.benchmark} inputs outside query timing")
@@ -2798,8 +3003,9 @@ def _main(args, workload=None):
     log(f"Queries:       {queries}")
     log(f"Config:        {config_path or '(default)'}")
     log(f"Pin:           {args.pin}")
+    log(f"Pin scope:     {pin_scope}")
     if PIN_COMPRESSION_PLAN_DIR:
-        log(f"Compression plans: {PIN_COMPRESSION_PLAN_DIR}")
+        log(f"Compression:   simpatico ({PIN_COMPRESSION_PLAN_DIR})")
     log(f"DuckDB profiling: {args.duckdb_profiling}")
     log(f"Pre-command:   {precmd}")
     log(f"Benchmark dir: {benchmark_dir}")
@@ -2828,6 +3034,7 @@ def _main(args, workload=None):
         writer = RuntimeCsv(csv.writer(f), len(queries))
         writer.result_format = args.result_format
         writer.parquet_compression = args.parquet_compression
+        writer.pin_compression = args.pin_compression
         writer.workload = workload
         writer.writerow(["engine", "query", "iteration", "runtime_s"])
         f.flush()
@@ -2874,6 +3081,7 @@ def _main(args, workload=None):
                 pin_after_iteration=args.pin_after_iteration,
                 s3_input=s3_input,
                 keep_going=args.keep_going,
+                pin_scope=pin_scope,
             )
         writer.write_totals()
 

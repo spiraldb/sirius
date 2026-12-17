@@ -41,6 +41,10 @@ class column_view;
 class table;
 }  // namespace cudf
 
+namespace vortex {
+class Expression;
+}
+
 namespace simpatico {
 class compressed_table;
 }  // namespace simpatico
@@ -160,6 +164,7 @@ struct pushdown_request {
     /// Join filters to test this column against while it decodes. Dynamic:
     /// snapshotted per batch, since builds publish mid-scan.
     std::vector<membership_probe> membership;
+    bool filter_only = false;
 
     [[nodiscard]] bool empty() const noexcept
     {
@@ -168,6 +173,7 @@ struct pushdown_request {
   };
 
   std::vector<column_entry> columns;
+  std::shared_ptr<const ::vortex::Expression> vortex_filter;
 
   /// Version of the dynamic filter set the @c membership probes were taken
   /// from (0 = none). Echoed back on the outcome so a scan that stopped using
@@ -277,6 +283,7 @@ struct pushdown_outcome {
   /// The decode ANDed the chunk's @ref decode_visibility_mask into its selection, so the
   /// scan must not re-apply it: a positional mask over a compacted batch selects wrongly.
   bool visibility_mask_applied = false;
+  std::vector<std::size_t> omitted_filter_columns;
 
   /// The decoded table holds only the request's leading @ref pushdown_request::output_prefix_width
   /// columns: the pure-filter columns after them were tested while decoding but never delivered.

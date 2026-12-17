@@ -14,10 +14,12 @@
  * limitations under the License.
  */
 
-#include "op/scan/table_scan/split_validation.hpp"
-
+#ifdef SIRIUS_ENABLE_VORTEX
+#include "op/scan/vortex_gpu_ingestible.hpp"
+#endif
 #include "op/scan/duckdb_native_gpu_ingestible.hpp"
 #include "op/scan/parquet_gpu_ingestible.hpp"  // IWYU pragma: keep
+#include "op/scan/table_scan/split_validation.hpp"
 #include "transparent/replay_admission.hpp"
 
 #include <duckdb/storage/single_file_block_manager.hpp>
@@ -209,12 +211,46 @@ std::shared_ptr<split_validator const> combine_split_validators(
 {
   return std::make_shared<combined_validator>(std::move(v));
 }
+#ifdef SIRIUS_ENABLE_VORTEX
+std::shared_ptr<split_validator const> vortex_split_validator(std::string path,
+                                                              std::string generation,
+                                                              uint64_t rows)
+{
+  struct validator final : split_validator {
+    validator(std::string path, std::string generation, uint64_t rows)
+      : path(std::move(path)), generation(std::move(generation)), rows(rows)
+    {
+    }
+    std::string path;
+    std::string generation;
+    uint64_t rows;
+
+    bool accepts(scan_info const& split) const noexcept override
+    {
+      return dynamic_cast<vortex_scan_info const*>(&split) != nullptr;
+    }
+    split_validation_evidence inspect(split_validation_context const& ctx,
+                                      scan_info const& split) const override
+    {
+      auto const& range = dynamic_cast<vortex_scan_info const&>(split);
+      if (range.file != path || range.source_generation != generation || range.row_end > rows ||
+          range.row_begin > range.row_end)
+        fail(ctx.contract, "Vortex split does not match the bound source");
+      if (ctx.required.any() || !split.certificates().empty())
+        fail(ctx.contract, "unexpected Vortex split requirements");
+      return {};
+    }
+  };
+  return std::make_shared<validator>(std::move(path), std::move(generation), rows);
+}
+#endif
 std::shared_ptr<split_validator const> default_split_validator(materializer_kind kind)
 {
   switch (kind) {
     case materializer_kind::parquet:
     case materializer_kind::iceberg: return parquet_split_validator();
     case materializer_kind::duckdb_native: return native_split_validator();
+    case materializer_kind::vortex: return nullptr;  // supplied by the bound source
     case materializer_kind::stream: return nullptr;  // streaming does not use scan metadata
   }
   throw std::invalid_argument("unknown materializer kind");

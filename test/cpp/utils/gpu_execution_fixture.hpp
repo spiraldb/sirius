@@ -111,8 +111,10 @@ class GpuExecutionFixture {
       auto cfg_path = sirius::test::integration_config_path();
       REQUIRE(fs::exists(cfg_path));
       config_guard = std::make_unique<sirius_config_env_guard>(cfg_path.string());
-      db           = std::make_unique<duckdb::DuckDB>(nullptr);  // in-memory host DB
-      con          = std::make_unique<duckdb::Connection>(*db);
+      // The shared test environment leaves SIRIUS_DISABLE set for standalone
+      // DuckDB tests. Enable Sirius while opening this private host database.
+      db  = sirius::test::open_sirius_db(nullptr, cfg_path);
+      con = std::make_unique<duckdb::Connection>(*db);
     }
 
     // Route all subsequent DDL/DML/queries into the on-disk database so the
@@ -411,6 +413,7 @@ class GpuExecutionFixture {
     auto cpu_result = con->Query(query);
     con->Query("SET gpu_execution = true;");
     REQUIRE(cpu_result);
+    if (cpu_result->HasError()) { UNSCOPED_INFO(cpu_result->GetError()); }
     REQUIRE_FALSE(cpu_result->HasError());
 
     REQUIRE(gpu_result->GetTypes() == cpu_result->GetTypes());

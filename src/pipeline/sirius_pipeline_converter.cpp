@@ -405,6 +405,7 @@ char const* dump_source_kind(op::scan::source_kind kind)
     case op::scan::source_kind::duckdb_native: return "duckdb_native";
     case op::scan::source_kind::parquet_local: return "parquet_local";
     case op::scan::source_kind::parquet_s3: return "parquet_s3";
+    case op::scan::source_kind::vortex: return "vortex";
     case op::scan::source_kind::stream_source: return "stream_source";
   }
   return "unknown";

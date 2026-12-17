@@ -12,6 +12,7 @@
 #include "config/options/space.hpp"
 #include "config/options/telemetry.hpp"
 #include "config/options/topology.hpp"
+#include "config/options/vortex.hpp"
 #include "config/validators.hpp"
 
 #include <string>
@@ -43,6 +44,7 @@ struct user_config : block_base<user_config> {
   space_options space;
   operator_options operator_params;
   output_options output;
+  vortex_options vortex;
   /// The launch scripts read sirius.distributed (scripts/sirius_distributed_config.py); Sirius
   /// keeps it as written.
   config_option<node> distributed = option<node>("distributed")
@@ -66,6 +68,7 @@ struct user_config : block_base<user_config> {
                       sub("space", space),
                       sub("operator_params", operator_params),
                       sub("output", output),
+                      sub("vortex", vortex),
                       distributed);
   }
 

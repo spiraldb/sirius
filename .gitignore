@@ -76,3 +76,6 @@ core.*
 
 # rattler-build output
 /output/
+
+# Optional local Vortex checkout used when SIRIUS_ENABLE_VORTEX=ON
+/third_party/vortex/

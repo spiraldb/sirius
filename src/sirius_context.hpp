@@ -63,6 +63,11 @@
 #include <utility>
 #include <vector>
 
+#ifdef SIRIUS_ENABLE_VORTEX
+#include "vortex_scan/device_sessions.hpp"
+#include "vortex_scan/pin_staging.hpp"
+#endif
+
 namespace cucascade::memory {
 class small_pinned_host_memory_resource;
 class topology_index;
@@ -833,6 +838,10 @@ class SiriusContext : public ClientContextState {
   [[nodiscard]] sirius::memory::sirius_memory_reservation_manager& get_memory_manager();
   [[nodiscard]] const sirius::memory::sirius_memory_reservation_manager& get_memory_manager() const;
 
+  // Keep pool storage alive for allocations that must survive terminate().
+  [[nodiscard]] std::shared_ptr<sirius::memory::sirius_memory_reservation_manager>
+  retain_memory_manager() const;
+
   /// \brief The data repository manager owned by @p query_id's query
   /// \return The manager, or nullptr
   [[nodiscard]] sirius::data::data_repository_manager_registry::manager_ptr
@@ -877,6 +886,11 @@ class SiriusContext : public ClientContextState {
   /// Rebuild scan caches with HOST downgrade borrowers quiesced, then rebind and resume them.
   /// The caller must hold exclusive maintenance admission, as for scan-manager cache resets.
   void reset_caches();
+#ifdef SIRIUS_ENABLE_VORTEX
+  sirius::vortex_scan::pin_staging_arena& vortex_pin_staging() { return vortex_pin_staging_; }
+  [[nodiscard]] std::shared_ptr<const sirius::vortex_scan::device_sessions> get_vortex_sessions()
+    const;
+#endif
 
   /// \brief Get the session's cuVS ANN index cache (GPU-resident, pinned indexes).
   [[nodiscard]] sirius::vss::cuvs_index_cache& get_cuvs_index_cache();
@@ -1052,6 +1066,9 @@ class SiriusContext : public ClientContextState {
   }
 
  private:
+  RebindQueryInfo finalize_prepare_impl(ClientContext& context,
+                                        PreparedStatementData& prepared_statement,
+                                        PreparedStatementMode mode);
   void throw_if_not_initialized() const;
   void rebind_fs_cache_on_host_executors();
   /// Acquire the slot. Errors on same-thread reacquire — a nested acquire on
@@ -1098,7 +1115,8 @@ class SiriusContext : public ClientContextState {
   // supports hardware decompression. Emplaced in initialize(), reset in
   // release_resources(); RAII restores the variable's prior state on destruction.
   std::optional<sirius::util::env_guard> hw_decompression_env_guard_;
-  std::unique_ptr<sirius::memory::sirius_memory_reservation_manager> memory_manager_;
+  // Quarantined borrowed buffers may retain the manager's uniquely owned spaces after terminate().
+  std::shared_ptr<sirius::memory::sirius_memory_reservation_manager> memory_manager_;
   // Session-lifetime cache of GPU-resident, pinned cuVS ANN indexes. Declared
   // after memory_manager_ so it is destroyed before it: each entry holds a
   // reservation into the manager's GPU spaces, so the manager must outlive the
@@ -1147,6 +1165,10 @@ class SiriusContext : public ClientContextState {
   std::unique_ptr<sirius::scan_manager::sirius_scan_manager> scan_manager_;
   std::vector<std::unique_ptr<sirius::parallel::downgrade_executor>> downgrade_executors_;
   std::unique_ptr<sirius::creator::task_creator> task_creator_;
+#ifdef SIRIUS_ENABLE_VORTEX
+  sirius::vortex_scan::pin_staging_arena vortex_pin_staging_;
+  std::shared_ptr<const sirius::vortex_scan::device_sessions> vortex_sessions_;
+#endif
 
   std::shared_ptr<sirius::event::query_event_publisher> event_publisher_{
     std::make_shared<sirius::event::query_event_publisher>()};

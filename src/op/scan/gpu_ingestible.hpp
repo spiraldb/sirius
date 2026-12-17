@@ -146,6 +146,11 @@ class gpu_ingestible : public std::enable_shared_from_this<gpu_ingestible> {
   /// failure. Called by the scan manager before it builds a disk-reading split_provider.
   virtual void ensure_metadata_prepared() {}
 
+  // Owning callback-domain cleanup, captured while this ingestible is alive.
+  // The engine may be destroyed before manager reset; never capture raw this.
+  // Returned closures must be idempotent and must not throw.
+  virtual std::function<void()> query_io_cleanup() const { return {}; }
+
   /**
    * @brief Snapshot check for remaining work. Thread-safe.
    *
@@ -353,6 +358,15 @@ class gpu_ingestible : public std::enable_shared_from_this<gpu_ingestible> {
   /// `post_filter_and_project`). An override returning a stale `true` silently corrupts
   /// decode-row-filtered steals.
   [[nodiscard]] virtual bool output_assembly_is_leading_identity() const noexcept { return false; }
+
+  /// True when output column i is materialized column i for every output column, with any
+  /// pure-filter columns trailing. Unlike @ref output_assembly_is_leading_identity this makes no
+  /// claim that the output can skip post_filter_and_project; it only lets a decoder slot stand for
+  /// the output column of the same index (the dynamic-filter decode bindings).
+  [[nodiscard]] virtual bool output_is_leading_prefix() const noexcept
+  {
+    return output_assembly_is_leading_identity();
+  }
 
   /// How many leading columns of @ref materialized_column_order the output reads; every
   /// materialized column at or past it is a pure-filter column the output never reads. Nullopt

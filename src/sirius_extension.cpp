@@ -89,6 +89,13 @@
 #include "duckdb/main/connection_manager.hpp"
 #include "exec/stream_plan_bindings.hpp"
 #include "exec/thread_util.hpp"
+#ifdef SIRIUS_ENABLE_VORTEX
+#include "op/scan/vortex_gpu_ingestible.hpp"
+#include "vortex_scan/encoded_pin.hpp"
+#include "vortex_scan/vortex_table_function.hpp"
+
+#include <vortex/cudf.hpp>
+#endif
 #include "helper/type_conversions.hpp"
 #include "io/s3/duckdb_secret_config.hpp"
 #include "io/s3/sirius_httpfs.hpp"  // sirius::io::s3::sirius_httpfs
@@ -762,25 +769,6 @@ void SiriusRegistration::GPUExecutionFunction(ClientContext& context,
   return plan;
 }
 
-struct PinTableArgs {
-  std::string path;
-  std::string tier;
-  std::string name;
-  std::optional<std::vector<std::string>> cols;
-  /// Per-column usefulness hints from `unique_cols`; each name denotes an independent key.
-  std::vector<std::string> declared_unique_columns;
-  /// Optional per-call request for Simpatico pin compression. When omitted,
-  /// the legacy session/config setting remains the default.
-  std::optional<bool> compression;
-  /// Resolved at bind time: "parquet" or "duckdb". Chosen from an explicit
-  /// `format` named parameter, else inferred from the path extension
-  /// (.parquet -> parquet, .db/.duckdb -> duckdb).
-  std::string format;
-  /// duckdb-native only: schema that contains the table named by `name`. Defaults
-  /// to "main"; the catalog search path (current/USE'd database) still applies.
-  std::string schema = "main";
-};
-
 struct PinTableFunctionData : public TableFunctionData {
   PinTableArgs args;
   bool finished = false;
@@ -1109,7 +1097,7 @@ unique_ptr<FunctionData> SiriusRegistration::PinTableBind(ClientContext& context
   }
 
   // Resolve the source format: an explicit 'format' parameter, else inferred from
-  // the path extension (.parquet -> parquet, .db/.duckdb -> duckdb).
+  // the path extension (.parquet, .vortex, or .db/.duckdb).
   auto to_lower = [](std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
     return s;
@@ -1121,27 +1109,37 @@ unique_ptr<FunctionData> SiriusRegistration::PinTableBind(ClientContext& context
   auto format_it = input.named_parameters.find("format");
   if (format_it != input.named_parameters.end() && !format_it->second.IsNull()) {
     result->args.format = to_lower(format_it->second.ToString());
-    if (result->args.format != "parquet" && result->args.format != "duckdb") {
-      throw BinderException("pin_table 'format' must be 'parquet' or 'duckdb', got '" +
+    if (result->args.format != "parquet" && result->args.format != "duckdb" &&
+        result->args.format != "vortex") {
+      throw BinderException("pin_table 'format' must be 'parquet', 'vortex' or 'duckdb', got '" +
                             result->args.format + "'");
     }
   } else if (!result->args.path.empty()) {
     auto lowered = to_lower(result->args.path);
     if (ends_with(lowered, ".parquet")) {
       result->args.format = "parquet";
+    } else if (ends_with(lowered, ".vortex")) {
+      result->args.format = "vortex";
     } else if (ends_with(lowered, ".db") || ends_with(lowered, ".duckdb")) {
       result->args.format = "duckdb";
     } else {
       throw BinderException("pin_table: cannot infer format from path '" + result->args.path +
-                            "'; pass format => 'parquet' or 'duckdb'");
+                            "'; pass format => 'parquet', 'vortex' or 'duckdb'");
     }
   } else {
     throw BinderException("pin_table: provide a positional path (parquet) or format => 'duckdb'");
   }
 
-  if (result->args.format == "parquet") {
+  if (result->args.format == "parquet" || result->args.format == "vortex") {
     if (result->args.path.empty()) {
-      throw BinderException("pin_table: format 'parquet' requires a positional path argument");
+      throw BinderException("pin_table: file formats require a positional path argument");
+    }
+    if (result->args.format == "vortex") {
+#ifndef SIRIUS_ENABLE_VORTEX
+      throw NotImplementedException("pin_table: Vortex support is not enabled in this build");
+#endif
+      if (result->args.tier == "parquet")
+        throw BinderException("pin_table: format 'vortex' supports only tiers 'gpu' and 'host'");
     }
   } else {
     if (result->args.tier == "parquet") {
@@ -1191,6 +1189,24 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
     *sirius_ctx, context, "pin_table", sirius::exec::query_admission::access::maintenance);
   auto const query_id = window.query_id();
   try {
+#ifdef SIRIUS_ENABLE_VORTEX
+    if (data.args.format == "vortex") {
+      bool const decoded =
+        sirius::vortex_scan::current_vortex_pin_decoded(context, *sirius_ctx, data.args);
+      SIRIUS_LOG_INFO("[vortex_pin] table={} representation={}",
+                      std::filesystem::path(data.args.path).stem().string(),
+                      decoded ? "decoded" : "encoded");
+      if (!decoded) {
+        sirius::vortex_scan::pin_encoded_table(context, *sirius_ctx, data.args);
+        output.data[0].Append(Value::BOOLEAN(true));
+        output.CheckCardinality(1);
+        data.finished = true;
+        std::move(window).finish();
+        return;
+      }
+    }
+#endif
+
     // The read is driven by sirius::materialize_all_batches (pin_table.cpp), which
     // round-robins the materialized batches across GPU memory spaces. Host pins continue
     // the scan manager's cursor across tables and interleave destination host spaces.
@@ -1293,7 +1309,49 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
       duckdb_pin_checkpoint_iteration =
         std::static_pointer_cast<sirius::op::scan::duckdb_native_gpu_ingestible>(ingestible)
           ->checkpoint_iteration();
-    } else {  // parquet
+    }
+#ifdef SIRIUS_ENABLE_VORTEX
+    else if (data.args.format == "vortex") {
+      auto info  = std::make_unique<sirius::op::scan::vortex_ingestible_table_info>();
+      info->bind = sirius::vortex_scan::bind_pin_source(context, data.args.path);
+      if (!info->bind->row_count)
+        throw NotImplementedException("Vortex pins of empty files are unsupported");
+      info->column_ids = sirius::vortex_scan::pin_column_ids(*info->bind, data.args);
+      for (auto const& id : info->column_ids) {
+        info->projection_ids.push_back(info->projection_ids.size());
+        pinned_column_types.push_back(info->bind->types.at(id.GetPrimaryIndex()));
+      }
+      info->context  = &context;
+      info->sessions = sirius_ctx->get_vortex_sessions();
+      if (!info->sessions) throw NotImplementedException("Vortex CUDA session is unavailable");
+      std::vector<int> device_ids;
+      for (auto const* space : gpu_spaces)
+        device_ids.push_back(space->get_device_id());
+      sirius::op::scan::check_vortex_gpu_devices(*info->sessions, device_ids);
+      auto const options = sirius::vortex_scan::current_pin_integration_options();
+      if (!options.engine_types || !options.engine_memory || !options.prepared_scans ||
+          !options.encoded_filters) {
+        auto sessions = std::make_shared<sirius::vortex_scan::device_sessions>();
+        for (auto const& [device, session] : *info->sessions) {
+          rmm::cuda_set_device_raii device_guard{rmm::cuda_device_id{device}};
+          sessions->emplace(device,
+                            std::make_shared<::vortex::Session>(
+                              ::vortex::cudf::with_integration_options(*session,
+                                                                       {options.engine_types,
+                                                                        options.engine_memory,
+                                                                        options.prepared_scans,
+                                                                        options.encoded_filters})));
+        }
+        info->sessions = std::move(sessions);
+      }
+      info->returned_types = sirius::op::scan::vortex_gpu_scan_types(*info->bind, info->column_ids);
+      info->output_arity   = info->column_ids.size();
+      info->approximate_batch_size = batch_size;
+      info->pin_layout_batches     = true;
+      ingestible                   = sirius::op::scan::make_ingestible(std::move(info));
+    }
+#endif
+    else {  // parquet
       auto& fs   = FileSystem::GetFileSystem(context);
       auto files = fs.GlobFiles(data.args.path);
       std::vector<std::string> file_paths;
@@ -1344,7 +1402,42 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
       ingestible = sirius::op::scan::make_ingestible(std::move(info));
     }
 
-    auto pin_options               = duckdb::query_operator_options(context);
+    auto pin_options = duckdb::query_operator_options(context);
+    sirius::pin_native_source decoded_pin_source;
+#ifdef SIRIUS_ENABLE_VORTEX
+    if (data.args.format == "vortex") {
+      decoded_pin_source = [&](sirius::pin_native_sink const& sink) {
+        sirius::vortex_scan::decoded_pin_metrics metrics;
+        auto const& info = dynamic_cast<sirius::op::scan::vortex_ingestible_table_info const&>(
+          ingestible->table_info());
+        sirius::vortex_scan::materialize_decoded_pin(
+          *info.bind,
+          *sirius_ctx,
+          info.column_ids,
+          sink,
+          [&](std::uint64_t begin,
+              std::uint64_t end,
+              cucascade::memory::memory_space& target,
+              ::cuda::stream_ref stream,
+              std::shared_ptr<sirius::vortex_scan::completed_read_observer> const& observer) {
+            auto& vortex = dynamic_cast<sirius::op::scan::vortex_gpu_ingestible&>(*ingestible);
+            if (!vortex.io_statistics()->pin_read_observer)
+              vortex.io_statistics()->pin_read_observer = observer;
+            if (!ingestible->has_processed_all_metadata()) {
+              auto task = ingestible->next_split_provider(
+                [&](std::string_view path) { return scan_mgr.io_context_for(path); });
+              if (task) task({});
+            }
+            sirius::op::scan::vortex_scan_info block{info.bind->path, begin, end, 1};
+            auto decoded = ingestible->materialize_metadata_to_table(block, target, stream);
+            return decoded.table.release(stream, target.get_default_allocator());
+          },
+          metrics);
+        if (auto cleanup = ingestible->query_io_cleanup()) cleanup();
+      };
+    }
+#endif
+
     auto const& pin_op_params      = *pin_options;
     bool const capture_chunk_stats = pin_op_params.enable_pinned_zone_map_pruning;
     // Read from the connection running the CALL, so a table pins with the carriers that
@@ -1377,6 +1470,7 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
     const auto& comp_cfg  = duckdb::session_compression_config(context);
     auto const unique_cfg = duckdb::query_operator_options(context);
     bool const compression_requested =
+      data.args.format != "vortex" &&
       data.args.compression.value_or(comp_cfg.enable_pin_table_compression);
     std::optional<std::string> plan_dsl;
     if (compression_requested && !comp_cfg.input_plan_dir.empty()) {
@@ -1475,7 +1569,7 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
       }
     }
 
-    // Uniqueness probe: with pin_table_prove_unique_keys, every column of a parquet pin is
+    // With pin_table_prove_unique_keys, every column of a decoded file pin is
     // observed for whole-table distinctness, as a join-key candidate and for late materialization.
     // A native table's scan takes the planner's PRIMARY KEY branch and never reads pin facts for
     // joins, so its columns are observed only when late materialization is on and could use them;
@@ -1484,8 +1578,9 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
     auto const pinned_column_names = cache_info.column_names();
     auto const probe_unique_columns =
       std::vector<bool>(pinned_column_names.size(),
-                        unique_cfg->prove_unique_keys && (data.args.format == "parquet" ||
-                                                          unique_cfg->enable_late_materialization));
+                        unique_cfg->prove_unique_keys &&
+                          (data.args.format == "parquet" || data.args.format == "vortex" ||
+                           unique_cfg->enable_late_materialization));
 
     auto pin_metadata = [&](std::vector<sirius::late_mat::unique_verdict> const& verdicts,
                             std::vector<std::size_t> row_counts) {
@@ -1526,7 +1621,8 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
          .capture_chunk_stats               = capture_chunk_stats,
          .enable_compressed_materialization = compressed_pin,
          .probe_unique_columns              = probe_unique_columns,
-         .unique_exact_max_bytes            = unique_cfg->unique_exact_max_bytes});
+         .unique_exact_max_bytes            = unique_cfg->unique_exact_max_bytes,
+         .source                            = decoded_pin_source});
       sirius_ctx->get_event_publisher().publish_compressed_materialization(
         sirius::event::compressed_materialization_activity::pin_columns_narrowed,
         count_narrowed_columns(host_result.column_storage));
@@ -1613,7 +1709,8 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
          .capture_chunk_stats               = capture_chunk_stats,
          .enable_compressed_materialization = compressed_pin,
          .probe_unique_columns              = probe_unique_columns,
-         .unique_exact_max_bytes            = unique_cfg->unique_exact_max_bytes});
+         .unique_exact_max_bytes            = unique_cfg->unique_exact_max_bytes,
+         .source                            = decoded_pin_source});
       sirius_ctx->get_event_publisher().publish_compressed_materialization(
         sirius::event::compressed_materialization_activity::pin_columns_narrowed,
         count_narrowed_columns(mat.column_storage));
@@ -2548,6 +2645,10 @@ void SiriusRegistration::RegisterGPUFunctions(DatabaseInstance& instance)
   // it wherever Sirius is loaded, not just on the FFI's embedded DuckDB, so a fragment plan binds
   // on the transparent path too.
   sirius::exec::register_stream_source_function(instance);
+#ifdef SIRIUS_ENABLE_VORTEX
+  sirius::vortex_scan::register_table_function(instance);
+  sirius::vortex_scan::register_replacement_scan(instance);
+#endif
 
   auto transaction = CatalogTransaction::GetSystemTransaction(instance);
   auto& catalog    = Catalog::GetSystemCatalog(instance);
@@ -4250,7 +4351,8 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
   config.AddExtensionOption(
     "pin_table_compression",
     "Default for pin_table calls that omit the compression named "
-    "parameter. Enabled by default; automatically selects plans when no table plan is supplied",
+    "parameter. Vortex pins retain encoded bytes when enabled and store decoded columns when "
+    "disabled. Other formats automatically select a compression plan unless one is supplied",
     LogicalType::BOOLEAN,
     Value::BOOLEAN(compression_defaults.enable_pin_table_compression),
     SetEnablePinTableCompression);
@@ -4294,9 +4396,9 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
 
   config.AddExtensionOption(
     "pin_table_compression_min_table_device_fraction",
-    "Select compression plans automatically for a GPU-tier pin only when its uncompressed size "
+    "Pin a GPU-tier table compressed or encoded automatically only when its uncompressed size "
     "is at least this finite, non-negative fraction of its GPUs' memory, and pin a smaller one "
-    "uncompressed; host pins are not gated; 0 disables the gate",
+    "uncompressed; host pins and explicit compression overrides are not gated; 0 disables the gate",
     LogicalType::DOUBLE,
     Value::DOUBLE(compression_defaults.min_table_device_fraction),
     SetPinTableCompressionMinTableDeviceFraction);

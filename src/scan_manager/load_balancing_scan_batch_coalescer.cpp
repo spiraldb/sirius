@@ -259,6 +259,7 @@ void load_balancing_scan_batch_coalescer::drain_cached_provider(
         split->row_filter_pending           = row_filter_pending;
         split->origin                       = std::move(next.origin);
         split->decode_attached              = std::move(next.decode_attached);
+        if (next.preferred_device >= 0) split->set_preferred_device_id(next.preferred_device);
         if (!publish(std::move(split))) break;
         continue;
       }

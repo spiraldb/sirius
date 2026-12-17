@@ -39,6 +39,7 @@
 #include <span>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -409,6 +410,13 @@ class readahead_scan_manager : public std::enable_shared_from_this<readahead_sca
   shared_scan_budget::token acquire_shared_ticket(const op::scan::scan_info& task, bool demand);
   std::atomic<bool> _prefetching_started{false};
   std::atomic<size_t> _cursor{0};
+
+  // Separate from disposal retries: publish a generation after enqueue/close,
+  // then snapshot it BEFORE candidate selection so a wake cannot be lost.
+  std::mutex _work_mutex;
+  std::condition_variable_any _work_cv;
+  std::uint64_t _work_generation{0};
+  void notify_work();
 
   /// Fill speculative capacity; abandon a candidate after bounded eviction attempts.
   void worker_loop(const std::stop_token& st);

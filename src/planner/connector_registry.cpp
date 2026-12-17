@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 
-#include "planner/connector_registry.hpp"
+#ifdef SIRIUS_ENABLE_VORTEX
+#include "vortex_scan/vortex_table_function.hpp"
+#endif
 
 #include "exec/stream_plan_bindings.hpp"
 #include "log/logging.hpp"
@@ -22,6 +24,7 @@
 #include "op/scan/dynamic_filter_merge.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "planner/connector_reference_cache.hpp"
+#include "planner/connector_registry.hpp"
 #include "planner/duckdb_host.hpp"
 #include "sirius_registration.hpp"
 
@@ -404,12 +407,40 @@ connector make_sirius_stream_source_connector()
           .certify                    = nullptr};
 }
 
-std::array<connector, 6> const entries{make_seq_scan_connector(),
-                                       make_parquet_scan_connector(),
-                                       make_read_parquet_connector(),
-                                       make_sirius_read_parquet_connector(),
-                                       make_iceberg_scan_connector(),
-                                       make_sirius_stream_source_connector()};
+#ifdef SIRIUS_ENABLE_VORTEX
+connector make_vortex_connector()
+{
+  return {.function_name              = "sirius_read_vortex",
+          .kind                       = kind::vortex,
+          .registry_profile           = "sirius.vortex.v1",
+          .bind_data_matches          = matches_bind<vortex_scan::bind_data>,
+          .lower                      = lower_vortex_scan,
+          .filter_mode                = mode::INCLUDE_AST_ROW_MASKS,
+          .byte_source                = bytes::local_file,
+          .permits_cpu_replay         = true,
+          .selector_outside_bind_data = false,
+          .decline_reason             = nullptr,
+          .provider                   = std::nullopt,
+          .certify                    = [](op::scan::bound_table_scan const&,
+                        op::sirius_physical_table_scan const&,
+                        duckdb::ClientContext&,
+                        scan_contract_provenance&) {
+            op::scan::certification_result result;
+            result.verdict = op::scan::eligibility_verdict::supported;
+            return result;
+          }};
+}
+#endif
+std::array const entries{
+#ifdef SIRIUS_ENABLE_VORTEX
+  make_vortex_connector(),
+#endif
+  make_seq_scan_connector(),
+  make_parquet_scan_connector(),
+  make_read_parquet_connector(),
+  make_sirius_read_parquet_connector(),
+  make_iceberg_scan_connector(),
+  make_sirius_stream_source_connector()};
 
 duckdb::vector<duckdb::TableFunction> copy_functions(duckdb::TableFunctionSet const& functions)
 {
@@ -530,6 +561,9 @@ duckdb::vector<duckdb::TableFunction> reference_functions(std::string const& nam
   if (name == "parquet_scan" || name == "read_parquet") {
     return parquet_reference_functions(db, name);
   }
+#ifdef SIRIUS_ENABLE_VORTEX
+  if (name == "sirius_read_vortex") return {vortex_scan::table_function()};
+#endif
   if (name == "sirius_read_parquet") return {duckdb::GetSiriusReadParquetFunction()};
   if (name == "sirius_stream_source") return {exec::get_stream_source_function()};
   // Iceberg is initialized at extension load, never during a planning lookup.

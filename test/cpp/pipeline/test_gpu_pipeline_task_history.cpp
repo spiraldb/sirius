@@ -16,6 +16,7 @@
 
 #include "catch.hpp"
 #include "data/data_batch_utils.hpp"
+#include "data/encoded_pin_representation.hpp"
 #include "data/sirius_converter_registry.hpp"
 #include "helper/type_conversions.hpp"
 #include "memory/device_transfer.hpp"
@@ -204,6 +205,40 @@ class fake_compressed_representation : public sirius::simpatico_compressed_repre
  private:
   std::size_t compressed_;
   std::size_t uncompressed_;
+};
+
+class fake_encoded_pin_representation : public sirius::encoded_pin_representation {
+ public:
+  explicit fake_encoded_pin_representation(cucascade::memory::memory_space& space)
+    : encoded_pin_representation(space)
+  {
+  }
+  std::unique_ptr<sirius::encoded_pin_representation> select_columns(
+    std::span<std::size_t const>, std::span<cudf::data_type const>) const override
+  {
+    return std::make_unique<fake_encoded_pin_representation>(
+      const_cast<cucascade::memory::memory_space&>(get_memory_space()));
+  }
+  std::unique_ptr<cucascade::idata_representation> clone(::cuda::stream_ref) const override
+  {
+    return std::make_unique<fake_encoded_pin_representation>(
+      const_cast<cucascade::memory::memory_space&>(get_memory_space()));
+  }
+  std::int64_t num_rows() const override { return 100; }
+  std::size_t num_columns() const override { return 1; }
+  int decode_device_id() const override { return 0; }
+  void set_decode_request(sirius::pushdown_request) override {}
+  void disable_row_selection() override {}
+  bool supports_membership_selection() const override { return false; }
+  bool set_membership_probes(std::vector<std::vector<sirius::membership_probe>>,
+                             std::uint64_t) override
+  {
+    return false;
+  }
+  bool has_predicate_request() const override { return false; }
+  std::size_t get_size_in_bytes() const override { return 1000000; }
+  std::size_t get_uncompressed_data_size_in_bytes() const override { return 100; }
+  std::size_t decode_working_set_bytes() const override { return 500; }
 };
 
 class fake_noncompressed_representation : public cucascade::idata_representation {
@@ -880,6 +915,31 @@ TEST_CASE("cached scan input materialization contributes to task reservations",
   auto ctx          = create_cached_scan_pipeline_context();
   auto global_state = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
     ctx.pipeline, sirius::test::make_test_telemetry_context());
+
+  SECTION("encoded pins charge incremental decode once on both tiers, including with history")
+  {
+    for (auto* space : {f.gpu_space, f.host_space}) {
+      auto batch =
+        cucascade::data_batch::make(0, std::make_unique<fake_encoded_pin_representation>(*space));
+      {
+        auto ro = batch->to_read_only();
+        CHECK(sirius::peak_materialization_bytes(ro.get_data()) == 500);
+      }
+      auto task = create_cached_scan_task(global_state, batch, 1);
+      auto info = task->get_estimated_reservation_size_info(f.gpu_space);
+      CHECK(info.input_basis == 100);
+      CHECK(info.bytes_to_materialize_input == 0);
+      CHECK(info.peak_memory_estimate == 500);
+      CHECK(info.reservation_size == 500);
+      global_state->get_memory_history().record({100, 20, 100});
+      auto historical   = create_cached_scan_task(global_state, batch, 2);
+      auto history_info = historical->get_estimated_reservation_size_info(f.gpu_space);
+      CHECK(history_info.bytes_to_materialize_input == 0);
+      CHECK(history_info.reservation_size == 500);
+      auto carrier = create_cached_scan_task(global_state, batch, 3, true, 20);
+      CHECK(carrier->get_estimated_reservation_size_info(f.gpu_space).reservation_size == 520);
+    }
+  }
 
   SECTION("HOST-cached input adds its upload size")
   {

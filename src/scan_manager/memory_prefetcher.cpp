@@ -220,6 +220,11 @@ std::size_t memory_prefetcher::sweep(::cuda::stream_ref stream,
             ro->get_current_tier() == cucascade::memory::Tier::GPU) {
           continue;
         }
+        if (auto const* encoded =
+              dynamic_cast<sirius::encoded_pin_representation const*>(ro->get_data());
+            encoded && encoded->has_predicate_request()) {
+          continue;
+        }
         batch_bytes = ro->get_data()->get_size_in_bytes();
         // A compressed batch stages its encoded payload on device while the
         // decoded output is written, so gate and reserve the conversion PEAK,

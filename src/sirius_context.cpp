@@ -17,6 +17,12 @@
 #include "sirius_context.hpp"
 
 #include "compression/spill_compression.hpp"
+#ifdef SIRIUS_ENABLE_VORTEX
+#include "vortex_scan/cuda_context_guard.hpp"
+#include "vortex_scan/vortex.hpp"
+#include "vortex_scan/vortex_table_function.hpp"
+#endif
+
 #include "config.hpp"
 #include "cucascade/memory/memory_reservation_manager.hpp"
 #include "data/sirius_converter_registry.hpp"
@@ -1168,7 +1174,7 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
       config_.get_scan_manager_config(), gpu_ids, spills_through_cufile, pool_bytes);
   }
 
-  memory_manager_ = std::make_unique<sirius::memory::sirius_memory_reservation_manager>(
+  memory_manager_ = std::make_shared<sirius::memory::sirius_memory_reservation_manager>(
     config_.get_memory_space_configs());
 
   // Session cache for pinned GPU-resident cuVS ANN indexes. Takes the memory
@@ -1341,6 +1347,23 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
                                                                 topology_index_,
                                                                 physical_counters_);
   scan_manager_->set_query_event_publisher(*query_event_publisher_);
+#ifdef SIRIUS_ENABLE_VORTEX
+  if (auto const level = config_.get_vortex_config().log_level) {
+    vx_set_log_level(static_cast<vx_log_level>(*level));
+  }
+  auto const gpu_spaces = memory_manager_->get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+  auto sessions         = std::make_shared<sirius::vortex_scan::device_sessions>();
+  for (auto const* space : gpu_spaces) {
+    auto const device_id = space->get_device_id();
+    try {
+      sessions->emplace(
+        device_id, std::make_shared<::vortex::Session>(::vortex::cudf::make_session(device_id)));
+    } catch (::vortex::VortexException const& error) {
+      SIRIUS_LOG_WARN("Vortex CUDA session unavailable for device {}: {}", device_id, error.what());
+    }
+  }
+  vortex_sessions_ = std::move(sessions);
+#endif
 
   // Wire the pipeline task queue into downgrade executors now that task_scheduler_
   // has been constructed.
@@ -1365,8 +1388,20 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
   rollback.committed = true;
 }
 
+#ifdef SIRIUS_ENABLE_VORTEX
+std::shared_ptr<const sirius::vortex_scan::device_sessions> SiriusContext::get_vortex_sessions()
+  const
+{
+  throw_if_not_initialized();
+  return vortex_sessions_;
+}
+#endif
+
 void SiriusContext::release_resources() noexcept
 {
+#ifdef SIRIUS_ENABLE_VORTEX
+  sirius::vortex_scan::restore_cuda_context restore_context;
+#endif
   // A failed initialization has admitted no queries and must remain retryable.
   if (is_initialized_) {
     admission_.close();
@@ -1420,10 +1455,8 @@ void SiriusContext::release_resources() noexcept
   }
   // Outstanding leases make resource destruction unsafe; failure here must be fatal.
   query_lifecycle_.clear();
+  if (task_scheduler_) { task_scheduler_->release_stopped_tasks(); }
   task_creator_.reset();
-  downgrade_executors_.clear();
-  task_scheduler_.reset();
-  telemetry_context_.reset();
 
   if (memory_manager_) {
     auto gpu_spaces = memory_manager_->get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
@@ -1436,6 +1469,10 @@ void SiriusContext::release_resources() noexcept
     cudaDeviceSynchronize();
   }
 
+#ifdef SIRIUS_ENABLE_VORTEX
+  vortex_sessions_.reset();
+  vortex_pin_staging_.clear();
+#endif
   scan_manager_.reset();
 
   // Free pinned cuVS indexes and release their GPU reservations while the
@@ -1443,10 +1480,17 @@ void SiriusContext::release_resources() noexcept
   // no kernels are still reading the index buffers being freed here.
   cuvs_index_cache_.reset();
 
-  // Drop any remaining per-query repositories while the memory manager is still alive. The
-  // downgrade executors (the only other holders of a manager reference) were stopped above, so
-  // no borrower can outlive this.
+  // Residual adopted outputs require their original executor streams at final release.
+  // All workers and repository borrowers are stopped, but their stream owners still exist.
   data_repository_registry_.clear();
+#ifdef SIRIUS_ENABLE_VORTEX
+  // This drain includes retirements queued before shutdown and by the releases above.
+  ::vortex::cudf::Batch::drain_deferred_releases();
+#endif
+
+  downgrade_executors_.clear();
+  task_scheduler_.reset();
+  telemetry_context_.reset();
 
   // Restore the previous cuDF pinned memory resource and threshold before destroying the
   // slab allocator — cuDF holds a non-owning reference and would dangle after reset().
@@ -1457,6 +1501,7 @@ void SiriusContext::release_resources() noexcept
   small_pinned_allocator_view_.reset();
   small_pinned_allocator_.reset();
 
+  if (memory_manager_) { memory_manager_->restore_device_resources(); }
   memory_manager_.reset();
 
   // Owns only a topology copy (no device resources); drop after the components
@@ -1588,6 +1633,13 @@ const sirius::memory::sirius_memory_reservation_manager& SiriusContext::get_memo
 {
   throw_if_not_initialized();
   return *memory_manager_;
+}
+
+std::shared_ptr<sirius::memory::sirius_memory_reservation_manager>
+SiriusContext::retain_memory_manager() const
+{
+  throw_if_not_initialized();
+  return memory_manager_;
 }
 
 sirius::data::data_repository_manager_registry::manager_ptr
@@ -2259,6 +2311,18 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     if (inner->physical_plan) target = inner.get();
   }
   auto& prepared = *target;
+  auto result    = finalize_prepare_impl(context, prepared, mode);
+#ifdef SIRIUS_ENABLE_VORTEX
+  if (!is_internal_query_active(context))
+    sirius::vortex_scan::finalize_remote_sources(context, statement, mode);
+#endif
+  return result;
+}
+
+RebindQueryInfo SiriusContext::finalize_prepare_impl(ClientContext& context,
+                                                     PreparedStatementData& prepared,
+                                                     PreparedStatementMode mode)
+{
   if (!is_internal_query_active(context)) {
     reject_update_to_pinned_table(*this, context, prepared);
   }
@@ -2483,6 +2547,9 @@ RebindQueryInfo SiriusContext::OnRebindPreparedStatement(ClientContext& context,
   // A rebind can change the target table. Finalize validates the new physical plan.
   if (current_rebind == RebindQueryInfo::DO_NOT_REBIND) {
     reject_update_to_pinned_table(*this, context, prepared);
+#ifdef SIRIUS_ENABLE_VORTEX
+    sirius::vortex_scan::validate_remote_execution(context, prepared);
+#endif
   }
 
   // Bind parameter values before GPU planning, including values whose types match

@@ -41,6 +41,15 @@ namespace sirius::scan_manager {
 
 readahead_scan_manager::~readahead_scan_manager() { stop(); }
 
+void readahead_scan_manager::notify_work()
+{
+  {
+    std::lock_guard lock(_work_mutex);
+    ++_work_generation;
+  }
+  _work_cv.notify_all();
+}
+
 void readahead_scan_manager::prepare_for_query(const sirius::planner::query& query)
 {
   _query_token     = sirius::value_of(query.query_id());
@@ -209,6 +218,7 @@ void readahead_scan_manager::register_scan_task(std::shared_ptr<op::scan::scan_i
   auto op_index        = _operator_id_to_queue_index.at(operator_id);
   auto& prefetch_queue = _ordered_work_queues.at(op_index);
   prefetch_queue->push(task);
+  notify_work();
   if (_physical_counters && _physical_counters->track_units) {
     try {
       if (auto const* parquet = dynamic_cast<op::scan::parquet_split_info const*>(task.get())) {
@@ -229,6 +239,7 @@ void readahead_scan_manager::mark_operator_closed(std::size_t operator_id)
   auto op_index        = _operator_id_to_queue_index.at(operator_id);
   auto& prefetch_queue = _ordered_work_queues.at(op_index);
   prefetch_queue->close();
+  notify_work();
 }
 
 void readahead_scan_manager::update_scan_state(std::size_t,
@@ -486,6 +497,11 @@ void readahead_scan_manager::worker_loop(const std::stop_token& st)
       break;
     }
 
+    std::uint64_t work_generation;
+    {
+      std::lock_guard lock(_work_mutex);
+      work_generation = _work_generation;
+    }
     bool const delayed_retry = bool(retry);
     auto candidate = delayed_retry ? std::exchange(retry, {}) : get_next_prefetching_candidate();
     if (!candidate) {
@@ -494,7 +510,8 @@ void readahead_scan_manager::worker_loop(const std::stop_token& st)
       // order cannot use.
       _counters.idle_polls.fetch_add(1, std::memory_order_relaxed);
       _gatekeeper.release();
-      std::this_thread::sleep_for(k_idle_wait);
+      std::unique_lock lock(_work_mutex);
+      _work_cv.wait_for(lock, st, k_idle_wait, [&] { return _work_generation != work_generation; });
       continue;
     }
 
@@ -510,7 +527,9 @@ void readahead_scan_manager::worker_loop(const std::stop_token& st)
         retry = std::move(candidate);
         // No IO capacity is held during backoff. Like idle polling, stop latency
         // is bounded by 10 ms; cancellation is checked before acquiring again.
-        std::this_thread::sleep_for(k_idle_wait);
+        std::unique_lock lock(_work_mutex);
+        _work_cv.wait_for(
+          lock, st, k_idle_wait, [&] { return _work_generation != work_generation; });
       }
     }
   }

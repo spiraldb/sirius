@@ -223,6 +223,17 @@ void task_scheduler::stop()
   _task_queue.drain();
 }
 
+void task_scheduler::release_stopped_tasks()
+{
+  if (_running.load()) {
+    throw std::logic_error("task_scheduler must be stopped before releasing queued tasks");
+  }
+  _task_queue.drain();
+  for (auto& [device_id, gpu_exec] : _gpu_executors) {
+    gpu_exec->drain_leftover_tasks();
+  }
+}
+
 void task_scheduler::set_task_creator(sirius::creator::task_creator& task_creator)
 {
   _task_creator = &task_creator;

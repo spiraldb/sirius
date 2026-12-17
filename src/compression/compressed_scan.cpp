@@ -47,14 +47,15 @@ namespace sirius {
 
 bool pushdown_request::empty() const noexcept
 {
-  return std::all_of(columns.begin(), columns.end(), [](auto const& c) { return c.empty(); });
+  return !vortex_filter &&
+         std::all_of(columns.begin(), columns.end(), [](auto const& c) { return c.empty(); });
 }
 
 bool pushdown_request::selects_rows() const noexcept
 {
-  return std::any_of(columns.begin(), columns.end(), [](auto const& c) {
-    return c.range.has_value() || !c.membership.empty();
-  });
+  return vortex_filter || std::any_of(columns.begin(), columns.end(), [](auto const& c) {
+           return c.range.has_value() || !c.membership.empty();
+         });
 }
 
 namespace {

@@ -22,7 +22,7 @@
 
 namespace sirius::op::scan {
 class split_validator;
-enum class materializer_kind : uint8_t { duckdb_native, parquet, iceberg, stream };
+enum class materializer_kind : uint8_t { duckdb_native, parquet, iceberg, stream, vortex };
 struct materializer_contract_identity {
   materializer_kind kind = materializer_kind::duckdb_native;
   std::string profile;
